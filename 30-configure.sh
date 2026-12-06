@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Configures Infisical the way an enterprise platform team would, entirely over the API:
+#   - two tenant projects (payments, checkout) with prod secrets
+#   - one machine identity per team, using Kubernetes Auth: workloads present an
+#     audience-bound service account token, which Infisical checks with a TokenReview
+#   - per-team service accounts and RBAC in the team namespaces
+#   - a private PKI: root CA, intermediate CA, policy, profile, and an application
+#     that cert-manager can request certificates from
+# Every created ID is saved to the state file, so the script is safe to re-run.
+source "$(dirname "$0")/lib/common.sh"
+require kubectl jq curl
+api_connect
+ORG_ID="$(state_get ORG_ID)"; [[ -n "${ORG_ID}" ]] || die "ORG_ID missing. Run 20-infisical.sh first"
+
+# Runs the API call only when KEY is not yet in state; saves the jq-extracted id.
+# Usage: once KEY JQ_PATH METHOD PATH BODY
+once() {
+  local key="$1" path="$2"; shift 2
+  local existing; existing="$(state_get "${key}")"
+  if [[ -n "${existing}" ]]; then echo "${existing}"; return; fi
+  local id; id="$(api "$@" | jq -r "${path}")"
+  [[ -n "${id}" && "${id}" != null ]] || die "could not create ${key}"
+  state_set "${key}" "${id}"; echo "${id}"
+}
+
+K8S_HOST="https://kubernetes.default.svc.cluster.local"
+K8S_CA="$(k -n default get configmap kube-root-ca.crt -o jsonpath='{.data.ca\.crt}')"
+
+# ---------------------------------------------------------------------------
+step "Tenant projects and secrets"
+seed_project() {
+  local team="$1" key="PROJECT_${2}"
+  local pid; pid="$(once "${key}" .project.id POST /api/v1/projects \
+    "$(jq -cn --arg n "${team}" '{projectName:$n, slug:$n, type:"secret-manager"}')")"
+  if [[ -n "$(state_get "SEEDED_${2}")" ]]; then info "project ${team} (${pid}) already seeded" >&2; echo "${pid}"; return; fi
+  api POST /api/v2/folders "$(jq -cn --arg p "${pid}" '{projectId:$p, environment:"prod", name:"database"}')" >/dev/null
+  local name value path
+  while IFS='|' read -r path name value; do
+    api POST "/api/v4/secrets/${name}" "$(jq -cn --arg p "${pid}" --arg v "${value}" --arg sp "${path}" \
+      '{projectId:$p, environment:"prod", secretPath:$sp, secretValue:$v}')" >/dev/null
+  done <<EOF
+/|API_KEY|${team}-api-$(rand_hex 8)
+/|FEATURE_FLAGS|{"newCheckout":true}
+/database|DB_USER|${team}_app
+/database|DB_PASSWORD|$(rand_hex 16)
+EOF
+  state_set "SEEDED_${2}" done
+  info "project ${team} (${pid}): 4 secrets in prod" >&2
+  echo "${pid}"
+}
+PAYMENTS_PROJECT="$(seed_project payments PAYMENTS | tail -1)"
+CHECKOUT_PROJECT="$(seed_project checkout CHECKOUT | tail -1)"
+
+# ---------------------------------------------------------------------------
+step "Workload service accounts and token reviewer"
+for pair in "${NS_APPS}:payments-app" "${NS_APPS_B}:checkout-app" "${NS_APPS}:payments-cert-issuer"; do
+  ns="${pair%%:*}"; sa="${pair##*:}"
+  k -n "${ns}" create serviceaccount "${sa}" --dry-run=client -o yaml | k apply -f - >/dev/null
+  info "${ns}/${sa} (no cluster-level permissions)"
+done
+# One reviewer account calls TokenReview for every identity. Workload tokens can then be
+# audience-bound to Infisical, which they cannot be when each workload reviews its own token.
+k -n "${NS_INFISICAL}" create serviceaccount infisical-token-reviewer --dry-run=client -o yaml | k apply -f - >/dev/null
+k create clusterrolebinding infisical-token-reviewer --clusterrole=system:auth-delegator \
+  --serviceaccount="${NS_INFISICAL}:infisical-token-reviewer" --dry-run=client -o yaml | k apply -f - >/dev/null
+k apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: infisical-token-reviewer
+  namespace: ${NS_INFISICAL}
+  annotations: {kubernetes.io/service-account.name: infisical-token-reviewer}
+type: kubernetes.io/service-account-token
+EOF
+reviewer_token() { k -n "${NS_INFISICAL}" get secret infisical-token-reviewer -o jsonpath='{.data.token}'; }
+has_reviewer_token() { [[ -n "$(reviewer_token)" ]]; }
+wait_until 30 has_reviewer_token || die "reviewer token was not issued"
+REVIEWER_JWT="$(reviewer_token | base64 -d)"
+info "token reviewer ${NS_INFISICAL}/infisical-token-reviewer bound to system:auth-delegator"
+
+# ---------------------------------------------------------------------------
+step "Machine identities with Kubernetes Auth"
+# The audience binds tokens to Infisical. Workloads that present their default
+# service account token (the Agent Injector) use an empty audience instead.
+make_identity() {
+  local key="$1" name="$2" ns="$3" sa="$4" project="$5" role="$6" audience="$7"
+  local iid; iid="$(once "IDENTITY_${key}" .identity.id POST /api/v1/identities \
+    "$(jq -cn --arg n "${name}" --arg o "${ORG_ID}" '{name:$n, organizationId:$o, role:"no-access"}')")"
+  local current; current="$(state_get "K8SAUTH_${key}")"
+  if [[ "${current}" != "reviewer;aud=${audience}" ]]; then
+    local method=POST; [[ -n "${current}" ]] && method=PATCH
+    api "${method}" "/api/v1/auth/kubernetes-auth/identities/${iid}" "$(jq -cn \
+      --arg host "${K8S_HOST}" --arg ca "${K8S_CA}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" --arg jwt "${REVIEWER_JWT}" \
+      '{kubernetesHost:$host, caCert:$ca, verifyTlsCertificate:true, tokenReviewMode:"api", tokenReviewerJwt:$jwt,
+        allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
+        accessTokenTTL:3600, accessTokenMaxTTL:86400}')" >/dev/null
+    state_set "K8SAUTH_${key}" "reviewer;aud=${audience}"
+  fi
+  if [[ -n "${project}" && -z "$(state_get "MEMBERSHIP_${key}")" ]]; then
+    api POST "/api/v1/projects/${project}/memberships/identities/${iid}" \
+      "$(jq -cn --arg r "${role}" '{roles:[{role:$r, isTemporary:false}]}')" >/dev/null
+    state_set "MEMBERSHIP_${key}" "${role}"
+  fi
+  info "${name}: ${ns}/${sa} -> ${role:-no project}, audience '${audience}' (${iid})"
+  k -n "${ns}" create secret generic "infisical-identity-${sa}" --from-literal=identityId="${iid}" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+}
+make_identity PAYMENTS "payments-workloads" "${NS_APPS}" payments-app "${PAYMENTS_PROJECT}" viewer infisical
+make_identity CHECKOUT "checkout-workloads" "${NS_APPS_B}" checkout-app "${CHECKOUT_PROJECT}" viewer ""
+make_identity PKI "payments-cert-issuer" "${NS_APPS}" payments-cert-issuer "" "" infisical
+
+# ---------------------------------------------------------------------------
+step "Private PKI"
+PKI_PROJECT="$(once PROJECT_PKI .project.id POST /api/v1/projects '{"projectName":"platform-pki","slug":"platform-pki","type":"cert-manager"}')"
+not_after() { date -u -v+"$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "+${1/y/ years}" +%Y-%m-%dT%H:%M:%SZ; }
+ROOT_CA="$(once PKI_ROOT_CA .id POST /api/v1/cert-manager/ca/internal "$(jq -cn --arg p "${PKI_PROJECT}" --arg na "$(not_after 10y)" \
+  '{projectId:$p, name:"vks-lab-root", status:"active", configuration:{type:"root", keyAlgorithm:"EC_secp384r1", commonName:"VKS Lab Infisical Root CA", organization:"VKS Validation", notAfter:$na, maxPathLength:-1}}')")"
+# Two-tier hierarchy with a license; the free plan allows one CA, so it issues from the root.
+if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
+  ISSUING_CA="$(once PKI_INT_CA .id POST /api/v1/cert-manager/ca/internal "$(jq -cn --arg p "${PKI_PROJECT}" \
+    '{projectId:$p, name:"vks-lab-workloads", status:"active", configuration:{type:"intermediate", keyAlgorithm:"EC_prime256v1", commonName:"VKS Lab Workload Issuing CA", organization:"VKS Validation"}}')")"
+  if [[ -z "$(state_get PKI_INT_SIGNED)" ]]; then
+    api POST "/api/v1/cert-manager/ca/internal/${ISSUING_CA}/certificate" "$(jq -cn --arg parent "${ROOT_CA}" \
+      --arg nb "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg na "$(not_after 5y)" \
+      '{parentCaId:$parent, notBefore:$nb, notAfter:$na, maxPathLength:0}')" | jq -r .certificateChain > "${STATE_DIR}/infisical-pki-chain.pem"
+    state_set PKI_INT_SIGNED done
+  fi
+else
+  warn "no license: issuing directly from the root CA (free plan allows one CA)"
+  ISSUING_CA="${ROOT_CA}"
+fi
+info "root CA ${ROOT_CA}, issuing CA ${ISSUING_CA}"
+POLICY="$(once PKI_POLICY .certificatePolicy.id POST "/api/v1/cert-manager/certificate-policies?projectId=${PKI_PROJECT}" \
+  '{"name":"internal-tls","description":"Service TLS for in-cluster workloads","extendedKeyUsages":{"allowed":["server_auth","client_auth"]},"validity":{"max":"90d"}}')"
+PROFILE="$(once PKI_PROFILE .certificateProfile.id POST "/api/v1/cert-manager/certificate-profiles?projectId=${PKI_PROJECT}" "$(jq -cn --arg pol "${POLICY}" --arg ca "${ISSUING_CA}" \
+  '{certificatePolicyId:$pol, slug:"internal-tls", caId:$ca, issuerType:"ca", description:"30-day service certificates", defaults:{ttlDays:30}}')")"
+if [[ -z "$(state_get PKI_ACTIVE)" ]]; then
+  api POST /api/v1/cert-manager/instance/active-project "$(jq -cn --arg p "${PKI_PROJECT}" '{projectId:$p}')" >/dev/null
+  state_set PKI_ACTIVE done
+fi
+APP="$(once PKI_APP .application.id POST "/api/v1/cert-manager/applications?projectId=${PKI_PROJECT}" "$(jq -cn --arg pr "${PROFILE}" '{name:"payments-services", description:"Payments team services", profileIds:[$pr]}')")"
+if [[ -z "$(state_get PKI_ENROLLMENT)" ]]; then
+  api PUT "/api/v1/cert-manager/applications/${APP}/profiles/${PROFILE}/enrollment/api" '{"autoRenew":false}' >/dev/null
+  api POST "/api/v1/cert-manager/access/identities/$(state_get IDENTITY_PKI)" '{"roles":[{"role":"member","isTemporary":false}]}' >/dev/null
+  api POST "/api/v1/cert-manager/applications/${APP}/identities/$(state_get IDENTITY_PKI)" '{"role":"operator"}' >/dev/null
+  state_set PKI_ENROLLMENT done
+fi
+info "application payments-services issues from profile internal-tls via cert-manager"
+
+step "Configuration done"

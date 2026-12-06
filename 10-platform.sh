@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# docs profile: creates the Infisical and tenant namespaces only. The documented
+# install brings its own Postgres, Redis, and ingress-nginx.
+# enterprise profile: installs the platform Infisical runs on:
+#   - namespaces with Pod Security Admission levels
+#   - cert-manager (skipped when the VKS add-on is present) and an internal CA
+#   - Gateway API ingress (Envoy Gateway, unless GATEWAY_CLASS points at an existing class)
+#   - PostgreSQL: CloudNativePG operator and a 3-instance cluster with a separate audit-log database
+#   - Redis with Sentinel: 3 nodes, password auth
+#   - default-deny NetworkPolicies for the Infisical and data namespaces
+source "$(dirname "$0")/lib/common.sh"
+require kubectl helm jq openssl
+
+SC="$(storage_class_flag)"
+
+# ---------------------------------------------------------------------------
+if docs_profile; then
+  step "Namespaces (docs profile)"
+  # VKS enforces the restricted Pod Security level by default; namespaces start there
+  # and 20-infisical.sh records a delta for any documented component that needs more.
+  ensure_namespace "${NS_INFISICAL}" restricted
+  for ns in "${NS_APPS}" "${NS_APPS_B}"; do
+    ensure_namespace "${ns}" restricted
+    k label namespace "${ns}" --overwrite infisical.com/client=true >/dev/null
+  done
+  info "StorageClass for the bundled Postgres and Redis: ${SC}"
+  step "Platform ready (docs profile: bundled Postgres, Redis, and ingress-nginx come with the chart)"
+  exit 0
+fi
+
+step "Namespaces and Pod Security levels"
+ensure_namespace "${NS_INFISICAL}" restricted
+ensure_namespace "${NS_DATA}" restricted
+ensure_namespace "${NS_GATEWAY}" restricted
+ensure_namespace cnpg-system restricted
+for ns in "${NS_GATEWAY}" "${NS_APPS}" "${NS_APPS_B}"; do
+  ensure_namespace "${ns}" restricted
+  k label namespace "${ns}" --overwrite infisical.com/client=true >/dev/null
+done
+k label namespace kube-system --overwrite infisical.com/client=true >/dev/null
+
+# ---------------------------------------------------------------------------
+step "cert-manager"
+if k get crd certificates.cert-manager.io >/dev/null 2>&1; then
+  info "using the cert-manager already on the cluster"
+else
+  ensure_namespace cert-manager restricted
+  h repo add jetstack https://charts.jetstack.io >/dev/null 2>&1 || true
+  h upgrade --install cert-manager jetstack/cert-manager --namespace cert-manager \
+    --version "${CERT_MANAGER_VERSION}" --set crds.enabled=true \
+    --set image.repository="$(image_repo quay.io/jetstack/cert-manager-controller)" \
+    --set webhook.image.repository="$(image_repo quay.io/jetstack/cert-manager-webhook)" \
+    --set cainjector.image.repository="$(image_repo quay.io/jetstack/cert-manager-cainjector)" \
+    --set startupapicheck.image.repository="$(image_repo quay.io/jetstack/cert-manager-startupapicheck)" \
+    --wait --timeout 5m >/dev/null
+  info "installed cert-manager ${CERT_MANAGER_VERSION}"
+fi
+CM_NS="$(k get deploy -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.namespace}')"
+
+info "creating the lab root CA (stands in for an enterprise CA such as AD CS)"
+k apply -f - >/dev/null <<EOF
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: {name: lab-selfsigned}
+spec: {selfSigned: {}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: lab-root-ca, namespace: ${CM_NS}}
+spec:
+  isCA: true
+  commonName: VKS Lab Root CA
+  secretName: lab-root-ca
+  duration: 87600h
+  privateKey: {algorithm: ECDSA, size: 384}
+  issuerRef: {name: lab-selfsigned, kind: ClusterIssuer}
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: {name: lab-ca}
+spec: {ca: {secretName: lab-root-ca}}
+EOF
+k -n "${CM_NS}" wait certificate/lab-root-ca --for=condition=Ready --timeout=120s >/dev/null
+k -n "${CM_NS}" get secret lab-root-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > "${STATE_DIR}/lab-root-ca.pem"
+# Infisical and its clients trust the lab CA through this ConfigMap.
+for ns in "${NS_INFISICAL}" "${NS_GATEWAY}" "${NS_APPS}" "${NS_APPS_B}" kube-system; do
+  k -n "${ns}" create configmap lab-root-ca --from-file=ca.crt="${STATE_DIR}/lab-root-ca.pem" --dry-run=client -o yaml | k apply -f - >/dev/null
+done
+info "root CA saved to ${STATE_DIR}/lab-root-ca.pem"
+
+# ---------------------------------------------------------------------------
+step "Gateway API ingress"
+if [[ -z "${GATEWAY_CLASS}" ]]; then
+  ensure_namespace envoy-gateway-system restricted
+  h upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" \
+    --namespace envoy-gateway-system --wait --timeout 5m >/dev/null
+  k apply -f - >/dev/null <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: envoy}
+spec: {controllerName: gateway.envoyproxy.io/gatewayclass-controller}
+EOF
+  GATEWAY_CLASS=envoy
+  info "installed Envoy Gateway ${CHART_ENVOY_GATEWAY_VERSION}, GatewayClass envoy"
+else
+  info "using existing GatewayClass ${GATEWAY_CLASS}"
+fi
+k apply -f - >/dev/null <<EOF
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: infisical-tls, namespace: ${NS_GATEWAY}}
+spec:
+  secretName: infisical-tls
+  dnsNames: ["${INFISICAL_HOSTNAME}"]
+  duration: 2160h
+  renewBefore: 360h
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Always}
+  issuerRef: {name: lab-ca, kind: ClusterIssuer}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: infisical, namespace: ${NS_GATEWAY}}
+spec:
+  gatewayClassName: ${GATEWAY_CLASS}
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: ${INFISICAL_HOSTNAME}
+      tls:
+        mode: Terminate
+        certificateRefs: [{name: infisical-tls}]
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector: {matchLabels: {kubernetes.io/metadata.name: ${NS_INFISICAL}}}
+EOF
+k -n "${NS_GATEWAY}" wait certificate/infisical-tls --for=condition=Ready --timeout=120s >/dev/null
+info "Gateway ${NS_GATEWAY}/infisical listens on https://${INFISICAL_HOSTNAME}"
+
+# ---------------------------------------------------------------------------
+step "PostgreSQL (CloudNativePG, ${POSTGRES_INSTANCES} instances)"
+h repo add cnpg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
+h upgrade --install cnpg cnpg/cloudnative-pg --namespace cnpg-system --version "${CHART_CNPG_VERSION}" \
+  --set image.repository="$(image_repo ghcr.io/cloudnative-pg/cloudnative-pg)" --wait --timeout 5m >/dev/null
+info "CloudNativePG operator ready"
+
+DB_PASSWORD="$(state_get_or_create DB_PASSWORD 'rand_hex 24')"
+k -n "${NS_DATA}" create secret generic infisical-db-owner --type=kubernetes.io/basic-auth \
+  --from-literal=username=infisical --from-literal=password="${DB_PASSWORD}" --dry-run=client -o yaml | k apply -f - >/dev/null
+
+k apply -f - >/dev/null <<EOF
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata: {name: infisical-db, namespace: ${NS_DATA}}
+spec:
+  instances: ${POSTGRES_INSTANCES}
+  imageName: $(image_repo ghcr.io/cloudnative-pg/postgresql):${POSTGRES_IMAGE_TAG}
+  primaryUpdateStrategy: unsupervised
+  enablePDB: true
+  storage:
+    size: ${POSTGRES_STORAGE_SIZE}
+    storageClass: ${SC}
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+  postgresql:
+    parameters:
+      max_connections: "300"
+  bootstrap:
+    initdb:
+      database: infisical
+      owner: infisical
+      secret: {name: infisical-db-owner}
+  managed:
+    roles: []
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata: {name: infisical-audit, namespace: ${NS_DATA}}
+spec:
+  name: infisical_audit
+  owner: infisical
+  cluster: {name: infisical-db}
+EOF
+info "waiting for ${POSTGRES_INSTANCES} Postgres instances (first start can take a few minutes)"
+k -n "${NS_DATA}" wait cluster.postgresql.cnpg.io/infisical-db --for=condition=Ready --timeout=600s >/dev/null
+k -n "${NS_DATA}" get pods -l cnpg.io/cluster=infisical-db -L role -o wide | sed 's/^/    /'
+
+# ---------------------------------------------------------------------------
+step "Redis with Sentinel (${REDIS_REPLICAS} nodes)"
+REDIS_PASSWORD="$(state_get_or_create REDIS_PASSWORD 'rand_hex 24')"
+k -n "${NS_DATA}" create secret generic infisical-redis --from-literal=redis-password="${REDIS_PASSWORD}" \
+  --dry-run=client -o yaml | k apply -f - >/dev/null
+h upgrade --install redis oci://registry-1.docker.io/bitnamicharts/redis --version "${CHART_REDIS_VERSION}" \
+  --namespace "${NS_DATA}" \
+  --set global.security.allowInsecureImages=true \
+  --set image.registry="${MIRROR_REGISTRY:-docker.io}" --set image.repository="${REDIS_IMAGE%:*}" --set image.tag="${REDIS_IMAGE##*:}" \
+  --set sentinel.image.registry="${MIRROR_REGISTRY:-docker.io}" --set sentinel.image.repository="${REDIS_SENTINEL_IMAGE%:*}" --set sentinel.image.tag="${REDIS_SENTINEL_IMAGE##*:}" \
+  --set architecture=replication --set sentinel.enabled=true --set sentinel.quorum=2 \
+  --set replica.replicaCount="${REDIS_REPLICAS}" \
+  --set auth.existingSecret=infisical-redis --set auth.existingSecretPasswordKey=redis-password \
+  --set replica.persistence.storageClass="${SC}" --set replica.persistence.size=2Gi \
+  --set replica.podAntiAffinityPreset=hard \
+  --set networkPolicy.enabled=false \
+  --wait --timeout 8m >/dev/null
+k -n "${NS_DATA}" get pods -l app.kubernetes.io/instance=redis -o wide | sed 's/^/    /'
+
+# ---------------------------------------------------------------------------
+step "NetworkPolicies"
+k apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny-ingress, namespace: ${NS_DATA}}
+spec: {podSelector: {}, policyTypes: [Ingress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-infisical-and-peers, namespace: ${NS_DATA}}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${NS_INFISICAL}}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny-ingress, namespace: ${NS_INFISICAL}}
+spec: {podSelector: {}, policyTypes: [Ingress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-api-clients, namespace: ${NS_INFISICAL}}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{port: 8080, protocol: TCP}]
+      from:
+        - podSelector: {}
+        - namespaceSelector: {matchLabels: {infisical.com/client: "true"}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: envoy-gateway-system}}
+EOF
+info "default deny in ${NS_INFISICAL} and ${NS_DATA}; Infisical API open only to namespaces labeled infisical.com/client=true"
+
+step "Platform ready"

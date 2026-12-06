@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Turns the evidence directory into ra-evidence.md: the cluster facts and package
+# table for the reference architecture, plus the validation results table.
+source "$(dirname "$0")/lib/common.sh"
+out="${EVIDENCE_DIR}/ra-evidence.md"
+results="${EVIDENCE_DIR}/results.tsv"
+
+latest_results() { # keeps the most recent result per test ID
+  [[ -f "${results}" ]] || return 0
+  awk -F'\t' '{ last[$2]=$0 } END { for (id in last) print last[id] }' "${results}" | sort -t$'\t' -k2,2
+}
+
+{
+  echo "# Infisical on vSphere Kubernetes Service: validation evidence"
+  echo
+  echo "Generated $(date -u +%Y-%m-%dT%H:%M:%SZ) from \`${EVIDENCE_DIR}\`. Install profile: **${INSTALL_PROFILE}**, FIPS image: **${INFISICAL_FIPS}**."
+  echo
+  echo "## Cluster"
+  echo
+  echo '```'
+  cat "${EVIDENCE_DIR}/node-facts.txt" 2>/dev/null
+  echo '```'
+  [[ -f "${EVIDENCE_DIR}/vks-packages.txt" ]] && { echo; echo "### VKS packages"; echo; echo '```'; tail -n +2 "${EVIDENCE_DIR}/vks-packages.txt"; echo '```'; }
+  [[ -f "${EVIDENCE_DIR}/vks-cluster.yaml" ]] && { echo; echo "### Cluster API manifest"; echo; echo '```yaml'; cat "${EVIDENCE_DIR}/vks-cluster.yaml"; echo '```'; }
+  echo
+  echo "## Infisical components (for Table 3, Kubernetes Cluster Packages)"
+  echo
+  echo "| Package | Chart version | App version | Namespace |"
+  echo "|---|---|---|---|"
+  h list -A -o json 2>/dev/null | jq -r '.[] | (.chart | capture("^(?<n>.+)-(?<v>v?[0-9][^-]*)$")) as $c
+    | "| \($c.n) | \($c.v) | \(.app_version) | \(.namespace) |"' | sort -u
+  img="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)"
+  [[ -n "${img}" ]] && { echo; echo "Running Infisical image: \`${img}\`"; }
+  echo
+  echo "## Pod Security posture"
+  echo
+  echo '```'
+  cat "${EVIDENCE_DIR}/psa-posture.txt" 2>/dev/null
+  echo '```'
+  echo
+  echo "## VKS deltas from the documented install"
+  echo
+  if [[ -s "${EVIDENCE_DIR}/deltas.tsv" ]]; then
+    echo "Each row is a change the kit made to Infisical's documented steps so they work on VKS."
+    echo
+    echo "| ID | Change | Why |"
+    echo "|---|---|---|"
+    awk -F'\t' '{ last[$2]=$0 } END { for (id in last) print last[id] }' "${EVIDENCE_DIR}/deltas.tsv" | sort -t$'\t' -k2,2 \
+      | awk -F'\t' '{ printf "| %s | %s | %s |\n", $2, $3, $4 }'
+  else
+    echo "None recorded."
+  fi
+  echo
+  echo "## Validation results"
+  echo
+  echo "| ID | Result | Test | Detail |"
+  echo "|---|---|---|---|"
+  latest_results | awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $2, $3, $4, $5 }'
+  echo
+  pass="$(latest_results | awk -F'\t' '$3=="PASS"' | wc -l | tr -d ' ')"
+  fail="$(latest_results | awk -F'\t' '$3=="FAIL"' | wc -l | tr -d ' ')"
+  skip="$(latest_results | awk -F'\t' '$3=="SKIP"' | wc -l | tr -d ' ')"
+  echo "**${pass} passed, ${fail} failed, ${skip} skipped.**"
+} > "${out}"
+
+step "Wrote ${out}"
+latest_results | awk -F'\t' '{ printf "    %-7s %-5s %s\n", $2, $3, $4 }'
