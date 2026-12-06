@@ -1,0 +1,52 @@
+# Infisical PKI Issuer for cert-manager: issues workload certificates from Infisical's
+# private CA. Prerequisites: cert-manager, the infisical-pki-issuer chart, a PKI
+# Application with an API-enrollment Certificate Profile, and Secret <identity-secret>.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: infisical-issuer-approver
+rules:
+  - apiGroups: [cert-manager.io]
+    resources: [signers]
+    verbs: [approve]
+    resourceNames:
+      - issuers.infisical-issuer.infisical.com/*
+      - clusterissuers.infisical-issuer.infisical.com/*
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: infisical-issuer-approver
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: infisical-issuer-approver}
+subjects:
+  - {kind: ServiceAccount, name: cert-manager, namespace: <cert-manager-namespace>}
+---
+apiVersion: infisical-issuer.infisical.com/v1alpha1
+kind: Issuer
+metadata:
+  name: infisical
+  namespace: team-payments
+spec:
+  url: http://infisical-infisical-standalone-infisical.infisical.svc.cluster.local:8080
+  application: payments-services
+  profile: internal-tls
+  authentication:
+    method: kubernetes
+    kubernetes:
+      identityIdRef: {name: <identity-secret>, namespace: team-payments, key: identityId}
+      serviceAccountRef: {name: payments-cert-issuer, namespace: team-payments}
+      serviceAccountTokenAudiences: [infisical]
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: payments-api-tls
+  namespace: team-payments
+spec:
+  secretName: payments-api-tls
+  commonName: payments-api.team-payments.svc
+  dnsNames: [payments-api.team-payments.svc, payments-api.team-payments.svc.cluster.local]
+  duration: 720h
+  renewBefore: 240h
+  privateKey: {algorithm: ECDSA, size: 256}
+  issuerRef: {name: infisical, kind: Issuer, group: infisical-issuer.infisical.com}

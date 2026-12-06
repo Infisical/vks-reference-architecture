@@ -19,7 +19,7 @@ nodes:
               readOnly: true
               pathType: DirectoryOrCreate
     extraMounts:
-      - hostPath: ./kind/psa
+      - hostPath: ./hack/kind/psa
         containerPath: /etc/kubernetes/psa
         readOnly: true
   - role: worker

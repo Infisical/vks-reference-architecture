@@ -1,0 +1,50 @@
+# Agent Injector: renders secrets to a file through an injected agent sidecar.
+# No Kubernetes Secret is created. The injector controller itself needs a "baseline"
+# namespace; the annotated workload below runs under "restricted".
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: checkout-agent
+  namespace: team-checkout
+data:
+  config.yaml: |
+    infisical:
+      address: "http://infisical-infisical-standalone-infisical.infisical.svc.cluster.local:8080"
+      auth:
+        type: kubernetes
+        config:
+          identity-id: "<identity-id>"
+    templates:
+      - destination-path: /infisical/secrets
+        template-content: |
+          {{- with listSecretsByProjectSlug "checkout" "prod" "/" }}{{ range . }}{{ .Key }}={{ .Value }}
+          {{ end }}{{ end }}
+        config:
+          polling-interval: 60s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-web
+  namespace: team-checkout
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: checkout-web}}
+  template:
+    metadata:
+      labels: {app: checkout-web}
+      annotations:
+        org.infisical.com/inject: "true"
+        org.infisical.com/inject-mode: sidecar-init
+        org.infisical.com/agent-config-map: checkout-agent
+        org.infisical.com/agent-image: infisical/cli:0.45.15
+        org.infisical.com/agent-set-security-context: "true"
+        org.infisical.com/agent-revoke-on-shutdown: "true"
+    spec:
+      serviceAccountName: checkout-app
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: [sh, -c, "sleep infinity"]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}

@@ -10,7 +10,7 @@
 source "$(dirname "$0")/lib/common.sh"
 require kubectl jq curl
 api_connect
-ORG_ID="$(state_get ORG_ID)"; [[ -n "${ORG_ID}" ]] || die "ORG_ID missing. Run 20-infisical.sh first"
+ORG_ID="$(state_get ORG_ID)"; [[ -n "${ORG_ID}" ]] || die "ORG_ID missing. Run install.sh first"
 
 # Runs the API call only when KEY is not yet in state; saves the jq-extracted id.
 # Usage: once KEY JQ_PATH METHOD PATH BODY

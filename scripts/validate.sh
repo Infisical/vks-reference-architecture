@@ -7,7 +7,7 @@
 #   DR   backup, restore into a fresh database, and decrypt with the escrowed root key
 #   AUD  audit events land in the separate audit database; optional SIEM stream
 #   PSA  Pod Security posture of every namespace the kit uses
-# Run all tests, or name groups: ./50-tests.sh ROT ISO
+# Run all tests, or name groups: ./validate.sh ROT ISO
 source "$(dirname "$0")/lib/common.sh"
 require kubectl jq openssl
 api_connect
@@ -18,7 +18,7 @@ want() { [[ " ${GROUPS_TO_RUN} " == *" $1 "* ]]; }
 # Waits until Postgres, Redis, and Infisical are all healthy, so each failure test
 # starts from a clean state instead of stacking on the previous one.
 wait_healthy() {
-  if docs_profile; then
+  if default_profile; then
     k -n "${NS_INFISICAL}" rollout status statefulset/postgresql --timeout=300s >/dev/null 2>&1 || warn "bundled Postgres not ready"
     k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=300s >/dev/null || warn "Infisical not fully ready"
     return
@@ -180,9 +180,9 @@ if want ISO; then
   [[ "${code}" == 403 ]] && record ISO-04 PASS "viewer role cannot modify its own project's secrets" "HTTP ${code}" \
     || record ISO-04 FAIL "viewer write returned HTTP ${code}"
 
-  if docs_profile; then
-    record ISO-05 SKIP "the documented install creates no NetworkPolicies (enterprise profile covers this)"
-    record ISO-06 SKIP "the documented install creates no NetworkPolicies (enterprise profile covers this)"
+  if default_profile; then
+    record ISO-05 SKIP "the documented install creates no NetworkPolicies (the production profile covers this)"
+    record ISO-06 SKIP "the documented install creates no NetworkPolicies (the production profile covers this)"
   else
   ensure_namespace untrusted restricted
   net_probe() { # namespace -> http code or 000
@@ -207,9 +207,9 @@ if want HA; then
   sleep 45
   ha_result HA-01 "secret reads continue while an Infisical pod is deleted" "$(probe_stop ha-01-probe)" 2
 
-  if docs_profile; then
+  if default_profile; then
     for t in HA-02 HA-03 HA-04; do
-      record "${t}" SKIP "the documented install runs single-instance bundled Postgres and Redis; the docs recommend external HA stores for production (enterprise profile)"
+      record "${t}" SKIP "the documented install runs single-instance bundled Postgres and Redis; the docs recommend external HA stores for production (production profile)"
     done
   else
   wait_healthy
@@ -272,8 +272,8 @@ if want UPG; then
 fi
 
 # ===========================================================================
-if want DR && docs_profile; then
-  record DR-01 SKIP "restore drill uses CloudNativePG; run it with the enterprise profile"
+if want DR && default_profile; then
+  record DR-01 SKIP "restore drill uses CloudNativePG; run it with the production profile"
 elif want DR; then
   step "DR-01: back up, restore into a fresh cluster, decrypt with the escrowed key"
   primary="$(k -n "${NS_DATA}" get cluster.postgresql.cnpg.io infisical-db -o jsonpath='{.status.currentPrimary}')"
@@ -358,7 +358,7 @@ if want AUD; then
     record AUD-01 SKIP "the current plan does not store audit logs (needs an enterprise license)"
   else
     wait_healthy
-    if docs_profile; then
+    if default_profile; then
       k -n "${NS_INFISICAL}" exec postgresql-0 -- env PGPASSWORD="$(state_get DB_PASSWORD)" psql -U infisical -d infisicalDB -At -F $'\t' -c \
         "select \"eventType\", count(*) from audit_logs group by 1 order by 2 desc limit 15" > "${EVIDENCE_DIR}/audit-summary.tsv" 2>&1 || true
       if grep -q -i 'secret' "${EVIDENCE_DIR}/audit-summary.tsv"; then

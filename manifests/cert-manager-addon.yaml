@@ -1,0 +1,19 @@
+# Installs the VKS cert-manager add-on on the cluster above (VKS 3.5 and later).
+# Apply in the vSphere Namespace from the Supervisor context. Pick the release from:
+#   kubectl get addonreleases -n vmware-system-vks-public | grep cert-manager
+apiVersion: addons.kubernetes.vmware.com/v1alpha1
+kind: AddonInstall
+metadata:
+  name: infisical-vks-cert-manager
+  namespace: <vsphere-namespace>
+spec:
+  addonRef:
+    name: cert-manager
+  releaseFilter:
+    ref:
+      name: <cert-manager-addon-release>
+      namespace: vmware-system-vks-public
+  clusters:
+    - selector:
+        matchLabels:
+          cluster.x-k8s.io/cluster-name: infisical-vks

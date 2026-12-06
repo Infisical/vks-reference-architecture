@@ -32,12 +32,12 @@ fi
 if k get crd certificates.cert-manager.io >/dev/null 2>&1; then
   info "cert-manager present: $(k get deploy -A -l app.kubernetes.io/name=cert-manager -o jsonpath='{.items[0].spec.template.spec.containers[0].image}')"
 else
-  info "cert-manager not installed: 10-platform.sh will install ${CERT_MANAGER_VERSION}"
+  info "cert-manager not installed: platform.sh will install ${CERT_MANAGER_VERSION}"
 fi
 if k get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
   capture gatewayclasses -- k get gatewayclass
 else
-  info "Gateway API CRDs not installed: 10-platform.sh will install them with Envoy Gateway"
+  info "Gateway API CRDs not installed: platform.sh will install them with Envoy Gateway"
 fi
 
 step "Pod Security Admission defaults"
@@ -62,7 +62,7 @@ for url in https://dl.cloudsmith.io https://registry-1.docker.io/v2/ https://ghc
        2>/dev/null | grep -qE '^[1-4][0-9][0-9]'; then
     info "reachable:   ${url}"; echo "reachable ${url}" >> "${EVIDENCE_DIR}/egress.txt"
   else
-    warn "unreachable: ${url} (mirror images with 05-mirror.sh and set MIRROR_REGISTRY)"; echo "unreachable ${url}" >> "${EVIDENCE_DIR}/egress.txt"
+    warn "unreachable: ${url} (mirror images with mirror-images.sh and set MIRROR_REGISTRY)"; echo "unreachable ${url}" >> "${EVIDENCE_DIR}/egress.txt"
   fi
 done
 k delete namespace "${probe_ns}" --wait=false >/dev/null

@@ -1,0 +1,16 @@
+# Helm values for infisical-standalone 1.12.6, following the self-hosting Helm guide.
+infisical:
+  replicaCount: 3
+  image:
+    repository: infisical/infisical      # infisical/infisical-fips for FIPS mode (Enterprise)
+    tag: "v0.167.16"
+  kubeSecretRef: infisical-secrets
+ingress:
+  enabled: true
+  hostName: infisical.example.com
+postgresql:
+  auth:
+    password: "<generate-a-password>"
+redis:
+  auth:
+    password: "<generate-a-password>"

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# docs profile: installs Infisical the way the self-hosting Helm docs describe: the
+# default profile: installs Infisical the way the self-hosting Helm docs describe: the
 # infisical-secrets Secret (ENCRYPTION_KEY, AUTH_SECRET, SITE_URL), then the
 # infisical-standalone chart with its bundled Postgres, Redis, and ingress-nginx.
 # Changes VKS forces on the documented steps are recorded as VKS deltas.
-# enterprise profile: installs Infisical in HA mode on the platform from 10-platform.sh:
+# production profile: installs Infisical in HA mode on the platform from platform.sh:
 #   - FIPS image, INFISICAL_REPLICAS pods spread across zones and nodes, PodDisruptionBudget
 #   - PostgreSQL over TLS (primary for writes, read replica pool, separate audit-log database)
 #   - Redis through Sentinel
@@ -24,11 +24,11 @@ else
   ENCRYPTION_KEY="$(state_get_or_create ENCRYPTION_KEY 'rand_hex 16')"
 fi
 AUTH_SECRET="$(state_get_or_create AUTH_SECRET 'rand_b64 32')"
-if docs_profile; then
+if default_profile; then
   DB_PASSWORD="$(state_get_or_create DB_PASSWORD 'rand_hex 24')"
   REDIS_PASSWORD="$(state_get_or_create REDIS_PASSWORD 'rand_hex 24')"
 else
-  DB_PASSWORD="$(state_get DB_PASSWORD)"; [[ -n "${DB_PASSWORD}" ]] || die "DB_PASSWORD missing from state. Run 10-platform.sh first"
+  DB_PASSWORD="$(state_get DB_PASSWORD)"; [[ -n "${DB_PASSWORD}" ]] || die "DB_PASSWORD missing from state. Run platform.sh first"
   REDIS_PASSWORD="$(state_get REDIS_PASSWORD)"
   DB_CA_B64="$(k -n "${NS_DATA}" get secret infisical-db-ca -o jsonpath='{.data.ca\.crt}')"
 fi
@@ -38,7 +38,7 @@ printf 'ENCRYPTION_KEY=%s\nAUTH_SECRET=%s\n' "${ENCRYPTION_KEY}" "${AUTH_SECRET}
 chmod 600 "${escrow}/infisical-root-keys.env"
 info "root keys escrowed to ${escrow}/infisical-root-keys.env (without ENCRYPTION_KEY a database backup cannot be decrypted)"
 
-if docs_profile; then
+if default_profile; then
   # The documented Secret: the chart wires DB_CONNECTION_URI and REDIS_URL to its bundled services.
   # The two *_INTERNAL_IP flags only let the test suite's in-cluster audit collector work.
   secret_args=(
@@ -87,7 +87,7 @@ info "Kubernetes Secret ${NS_INFISICAL}/infisical-secrets written"
 step "Helm install infisical-standalone ${CHART_INFISICAL_VERSION}"
 image="infisical/infisical"; [[ "${INFISICAL_FIPS}" == "true" ]] && image="infisical/infisical-fips"
 values="${STATE_DIR}/infisical-values.yaml"
-if docs_profile; then
+if default_profile; then
 # The documented values: image, ingress hostname, and the bundled data stores.
 # The chart's sample Postgres and Redis passwords are replaced with generated ones.
 cat > "${values}" <<EOF
@@ -155,7 +155,7 @@ helm_install() {
   h upgrade --install "${RELEASE}" infisical-helm-charts/infisical-standalone --version "${CHART_INFISICAL_VERSION}" \
     --namespace "${NS_INFISICAL}" -f "${values}" --timeout "$1" >/dev/null
 }
-if docs_profile; then
+if default_profile; then
   # The documented install runs ingress-nginx's admission Job as a pre-install hook.
   # When Pod Security rejects it, Helm waits for the hook until it times out.
   if ! helm_install 4m 2>"${EVIDENCE_DIR}/helm-install-first-attempt.txt"; then
@@ -176,14 +176,14 @@ k -n "${NS_INFISICAL}" patch deploy infisical-infisical-standalone-infisical --t
   {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"httpGet":{"path":"/api/status","port":8080},"periodSeconds":20,"failureThreshold":6,"timeoutSeconds":5}}
 ]' >/dev/null
 info "added startup and liveness probes"
-docs_profile && delta DLT-02 "added a startup probe and a liveness probe to the Infisical Deployment" \
+default_profile && delta DLT-02 "added a startup probe and a liveness probe to the Infisical Deployment" \
   "the chart has only a readiness probe, so a pod that hangs at startup is never restarted"
 if ! k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=900s; then
   k -n "${NS_INFISICAL}" logs -l component=infisical --tail=200 2>&1 | grep -E '"severity":"ERROR"' | jq -r '.err.message // .msg' 2>/dev/null | sort -u | head -5 | sed 's/^/    /'
   die "Infisical pods did not become ready"
 fi
 
-if ! docs_profile; then
+if ! default_profile; then
 step "PodDisruptionBudget and HTTPRoute"
 k apply -f - >/dev/null <<EOF
 apiVersion: policy/v1
@@ -239,8 +239,8 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
     || record SRV-04 FAIL "license key set but plan has no enterprise features"
 fi
 
-# docs profile: through the bundled ingress-nginx, by hostname.
-if docs_profile; then
+# default profile: through the bundled ingress-nginx, by hostname.
+if default_profile; then
   ing_svc="$(k -n "${NS_INFISICAL}" get svc -l app.kubernetes.io/component=controller,app.kubernetes.io/name=ingress-nginx -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
   if [[ -n "${ing_svc}" ]]; then
     lb_ip="$(k -n "${NS_INFISICAL}" get svc "${ing_svc}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
@@ -258,7 +258,7 @@ if docs_profile; then
   fi
 fi
 
-# enterprise profile: through the Gateway, with TLS verified against the lab CA.
+# production profile: through the Gateway, with TLS verified against the lab CA.
 gw_svc="$(k -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=infisical -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
 if [[ -n "${gw_svc}" ]]; then
   lb_ip="$(k -n envoy-gateway-system get svc "${gw_svc}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"

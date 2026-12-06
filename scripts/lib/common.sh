@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # Load user config, then fill defaults for anything unset.
 if [[ -f "${REPO_ROOT}/config.env" ]]; then
@@ -164,7 +164,7 @@ delta() {
   printf '    %s[VKS DELTA]%s %s %s\n' "${c_yellow}" "${c_reset}" "$1" "$2"
   printf '%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" >> "${EVIDENCE_DIR}/deltas.tsv"
 }
-docs_profile() { [[ "${INSTALL_PROFILE}" == "docs" ]]; }
+default_profile() { [[ "${INSTALL_PROFILE}" != "production" ]]; }
 
 # Checks a namespace for pods that Pod Security rejected. If any, relabels it to
 # baseline, restarts its workloads, and records a delta. Usage: relax_if_rejected NS ID

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# docs profile: creates the Infisical and tenant namespaces only. The documented
+# default profile: creates the Infisical and tenant namespaces only. The documented
 # install brings its own Postgres, Redis, and ingress-nginx.
-# enterprise profile: installs the platform Infisical runs on:
+# production profile: installs the platform Infisical runs on:
 #   - namespaces with Pod Security Admission levels
 #   - cert-manager (skipped when the VKS add-on is present) and an internal CA
 #   - Gateway API ingress (Envoy Gateway, unless GATEWAY_CLASS points at an existing class)
@@ -14,17 +14,17 @@ require kubectl helm jq openssl
 SC="$(storage_class_flag)"
 
 # ---------------------------------------------------------------------------
-if docs_profile; then
-  step "Namespaces (docs profile)"
+if default_profile; then
+  step "Namespaces (default profile)"
   # VKS enforces the restricted Pod Security level by default; namespaces start there
-  # and 20-infisical.sh records a delta for any documented component that needs more.
+  # and install.sh records a delta for any documented component that needs more.
   ensure_namespace "${NS_INFISICAL}" restricted
   for ns in "${NS_APPS}" "${NS_APPS_B}"; do
     ensure_namespace "${ns}" restricted
     k label namespace "${ns}" --overwrite infisical.com/client=true >/dev/null
   done
   info "StorageClass for the bundled Postgres and Redis: ${SC}"
-  step "Platform ready (docs profile: bundled Postgres, Redis, and ingress-nginx come with the chart)"
+  step "Platform ready (default profile: bundled Postgres, Redis, and ingress-nginx come with the chart)"
   exit 0
 fi
 

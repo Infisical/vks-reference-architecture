@@ -1,0 +1,11 @@
+# The Infisical namespace. VKS enforces the "restricted" Pod Security level by default.
+# The chart's bundled ingress-nginx needs "baseline"; Infisical, PostgreSQL, and Redis
+# meet "restricted". To keep "restricted", disable the bundled ingress-nginx (see 3A).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: infisical
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
