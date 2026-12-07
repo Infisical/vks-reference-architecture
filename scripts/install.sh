@@ -75,6 +75,9 @@ secret_env() {
 if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then info "enterprise license key loaded from INFISICAL_LICENSE_KEY"
 else warn "INFISICAL_LICENSE_KEY not set: enterprise-only tests will be skipped"; fi
 secret_env | secret_apply "${NS_INFISICAL}" infisical-secrets
+# Infisical reads the Secret only at startup; a checksum on the pod template restarts the
+# pods when its contents change (for example, a license added to an existing install).
+SECRET_CHECKSUM="$(secret_env | openssl dgst -sha256 | awk '{print $NF}')"
 info "Kubernetes Secret ${NS_INFISICAL}/infisical-secrets written"
 
 step "Helm install infisical-standalone ${CHART_INFISICAL_VERSION}"
@@ -163,6 +166,8 @@ info "values saved to ${values}"
 # delay that keeps a terminating pod serving until it has left the Service endpoints.
 k -n "${NS_INFISICAL}" patch deploy infisical-infisical-standalone-infisical --type=json --patch-file "${REPO_ROOT}/manifests/infisical-probes-patch.yaml" >/dev/null
 info "added startup and liveness probes and a preStop delay"
+k -n "${NS_INFISICAL}" patch deploy infisical-infisical-standalone-infisical --type=merge \
+  -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"infisical.com/secret-checksum\":\"${SECRET_CHECKSUM}\"}}}}}" >/dev/null
 if ! k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=900s; then
   k -n "${NS_INFISICAL}" logs -l component=infisical --tail=200 2>&1 | grep -E '"severity":"ERROR"' | jq -r '.err.message // .msg' 2>/dev/null | sort -u | head -5 | sed 's/^/    /'
   die "Infisical pods did not become ready"
