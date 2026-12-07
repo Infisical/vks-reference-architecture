@@ -5,7 +5,7 @@
 source "$(dirname "$0")/lib/common.sh"
 
 step "Tools"
-require kubectl helm jq yq openssl curl
+require kubectl helm jq openssl curl
 info "kubectl $(kubectl version --client -o json | jq -r .clientVersion.gitVersion), helm $(helm version --template '{{.Version}}')"
 
 step "Cluster access"
@@ -71,8 +71,15 @@ if [[ -n "${SUPERVISOR_CONTEXT}" && -n "${VKS_CLUSTER_NAME}" ]]; then
   step "Supervisor: cluster definition"
   kubectl --context "${SUPERVISOR_CONTEXT}" get cluster -A -o json \
     | jq --arg n "${VKS_CLUSTER_NAME}" '.items[] | select(.metadata.name==$n) | del(.metadata.managedFields, .metadata.uid, .metadata.resourceVersion, .metadata.generation, .metadata.creationTimestamp, .status)' \
-    | yq -P > "${EVIDENCE_DIR}/vks-cluster.yaml"
-  info "saved ${EVIDENCE_DIR}/vks-cluster.yaml"
+    > "${EVIDENCE_DIR}/vks-cluster.json"
+  # Convert to YAML for the reference architecture when PyYAML is available.
+  if python3 -c 'import yaml' 2>/dev/null; then
+    python3 -c 'import sys, json, yaml; print(yaml.safe_dump(json.load(sys.stdin), sort_keys=False), end="")' \
+      < "${EVIDENCE_DIR}/vks-cluster.json" > "${EVIDENCE_DIR}/vks-cluster.yaml"
+    info "saved ${EVIDENCE_DIR}/vks-cluster.yaml"
+  else
+    info "saved ${EVIDENCE_DIR}/vks-cluster.json"
+  fi
   kubectl --context "${SUPERVISOR_CONTEXT}" get virtualmachineclass -o wide > "${EVIDENCE_DIR}/vm-classes.txt" 2>/dev/null || true
 fi
 

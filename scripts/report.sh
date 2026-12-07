@@ -21,7 +21,11 @@ latest_results() { # keeps the most recent result per test ID
   cat "${EVIDENCE_DIR}/node-facts.txt" 2>/dev/null
   echo '```'
   [[ -f "${EVIDENCE_DIR}/vks-packages.txt" ]] && { echo; echo "### VKS packages"; echo; echo '```'; tail -n +2 "${EVIDENCE_DIR}/vks-packages.txt"; echo '```'; }
-  [[ -f "${EVIDENCE_DIR}/vks-cluster.yaml" ]] && { echo; echo "### Cluster API manifest"; echo; echo '```yaml'; cat "${EVIDENCE_DIR}/vks-cluster.yaml"; echo '```'; }
+  if [[ -f "${EVIDENCE_DIR}/vks-cluster.yaml" ]]; then
+    echo; echo "### Cluster API manifest"; echo; echo '```yaml'; cat "${EVIDENCE_DIR}/vks-cluster.yaml"; echo '```'
+  elif [[ -f "${EVIDENCE_DIR}/vks-cluster.json" ]]; then
+    echo; echo "### Cluster API manifest"; echo; echo '```json'; cat "${EVIDENCE_DIR}/vks-cluster.json"; echo '```'
+  fi
   echo
   echo "## Infisical components (for Table 3, Kubernetes Cluster Packages)"
   echo
