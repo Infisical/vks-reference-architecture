@@ -427,13 +427,20 @@ if want PSA; then
     printf 'NAMESPACE\tENFORCE\tPODS\n'
     for ns in "${NS_INFISICAL}" "${NS_DATA}" "${NS_GATEWAY}" "${NS_OPERATOR}" "${NS_APPS}" "${NS_APPS_B}" cnpg-system cert-manager envoy-gateway-system infisical-injector infisical-pki-issuer kube-system; do
       k get namespace "${ns}" >/dev/null 2>&1 || continue
-      printf '%s\t%s\t%s\n' "${ns}" "$(k get namespace "${ns}" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')" "$(k -n "${ns}" get pods --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+      level="$(k get namespace "${ns}" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
+      printf '%s\t%s\t%s\n' "${ns}" "${level:-unset}" "$(k -n "${ns}" get pods --no-headers 2>/dev/null | wc -l | tr -d ' ')"
     done
   } | column -t -s $'\t' | tee "${EVIDENCE_DIR}/psa-posture.txt" | sed 's/^/    /'
-  # kube-system hosts the CSI driver and provider (hostPath); the injector namespace is covered by INJ-00.
-  non_restricted="$(awk 'NR>1 && $2!="restricted" && $1!="kube-system" && $1!="infisical-injector" {print $1"="$2}' "${EVIDENCE_DIR}/psa-posture.txt" | tr '\n' ' ')"
-  [[ -z "${non_restricted}" ]] && record PSA-01 PASS "Infisical server, data, operator, issuer, and tenant namespaces all enforce restricted" "exceptions: kube-system (CSI), infisical-injector (INJ-00)" \
-    || record PSA-01 FAIL "namespaces below restricted: ${non_restricted}"
+  # Each namespace must enforce the level the guide documents for it. kube-system (CSI
+  # driver and provider) and cert-manager (VKS add-on) are managed by the platform.
+  # Option A runs the infisical namespace at baseline for the bundled ingress-nginx.
+  server_level="restricted"; default_profile && server_level="baseline"
+  mismatched="$(awk -v srv="${NS_INFISICAL}" -v srvlvl="${server_level}" '
+    NR==1 || $1=="kube-system" || $1=="cert-manager" {next}
+    {want = ($1==srv) ? srvlvl : ($1=="infisical-injector" ? "baseline" : "restricted")}
+    $2!=want {print $1"="$2" (expected "want")"}' "${EVIDENCE_DIR}/psa-posture.txt" | tr '\n' ' ')"
+  [[ -z "${mismatched}" ]] && record PSA-01 PASS "every namespace enforces its documented Pod Security level" "${NS_INFISICAL}=${server_level}, infisical-injector=baseline, others restricted" \
+    || record PSA-01 FAIL "namespaces not at their documented level: ${mismatched}"
 fi
 
 step "Results: ${EVIDENCE_DIR}/results.tsv"

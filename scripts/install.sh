@@ -252,7 +252,7 @@ if default_profile; then
     if [[ -n "${lb_ip}" ]]; then target="${lb_ip}:80"
     else k -n "${NS_INFISICAL}" port-forward "svc/${ing_svc}" 18081:80 >/dev/null 2>&1 & pf=$!; sleep 3; target="127.0.0.1:18081"; fi
     if curl -sf -H "Host: ${INFISICAL_HOSTNAME}" "http://${target}/api/status" -o "${EVIDENCE_DIR}/status-via-ingress.json"; then
-      record SRV-05 PASS "UI and API reachable through the bundled ingress-nginx at ${INFISICAL_HOSTNAME}" "${lb_ip:+LoadBalancer ${lb_ip}}"
+      record SRV-05 PASS "UI and API reachable through the bundled ingress-nginx at ${INFISICAL_HOSTNAME}" "${lb_ip:+via LoadBalancer ${lb_ip}}${lb_ip:-via port-forward; LoadBalancer address pending}"
     else
       record SRV-05 FAIL "ingress-nginx did not route ${INFISICAL_HOSTNAME} to Infisical"
     fi

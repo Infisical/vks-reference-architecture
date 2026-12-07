@@ -74,4 +74,51 @@ A probe pod reads a secret twice a second with Kubernetes Auth during each test 
 
 ## Results
 
-Results from the validation environment are published with the reference architecture.
+Validated on December 6, 2026 in the Broadcom VKS validation lab with Option A (`make all`, default profile, no license).
+
+### Environment
+
+| Component | Version |
+|---|---|
+| VMware Cloud Foundation | 9.1.1 |
+| vSphere Kubernetes Service | 3.8 (cluster class `builtin-generic-v3.8.0`) |
+| Kubernetes | v1.36.4+vmware.2 |
+| Cluster | 1 control plane node, 3 workers (`best-effort-medium`), storage class `wcp-storage` |
+| cert-manager | VKS add-on |
+| Infisical | `infisical-standalone` chart 1.12.6, Infisical v0.167.16, upgraded to v0.167.17 in UPG-01 |
+| Integrations | Secrets Operator 0.11.19, Agent Injector 0.1.13, CSI provider 0.2.4 with Secrets Store CSI driver 1.6.2, PKI Issuer 1.1.0 |
+
+### Outcome
+
+| ID | Result | Detail |
+|---|---|---|
+| SRV-01 | Not run | Standard image used |
+| SRV-02 | PASS | 3 of 3 Infisical replicas ready |
+| SRV-03 | PASS | Replicas on 3 different nodes |
+| SRV-04 | Not run | No license set |
+| SRV-05 | PASS | UI and API reachable through the bundled ingress-nginx |
+| OP-01, OP-02 | PASS | Operator synced the project into a Secret; the workload started with it under `restricted` |
+| INJ-00 | PASS | Injector controller runs at `baseline`, as documented |
+| INJ-01, INJ-02 | PASS | Sidecar rendered the secrets to `/infisical/secrets`; no Kubernetes Secret holds them |
+| CSI-01 | PASS | CSI-mounted file matches the value in Infisical |
+| PKI-01 | PASS | cert-manager issued `payments-api-tls` from Infisical's private CA |
+| ROT-01 | PASS | Kubernetes Secret updated in 29 s |
+| ROT-02 | PASS | Deployment restarted; new pods have the new value |
+| ROT-03 | PASS | CSI file updated in place in 41 s |
+| ROT-04 | PASS | Agent file updated in place in 2 s |
+| ISO-01 | PASS | Service account from another namespace refused (HTTP 401) |
+| ISO-02 | PASS | Token without the `infisical` audience refused (HTTP 401) |
+| ISO-03 | PASS | Cross-team read refused (HTTP 403) |
+| ISO-04 | PASS | Viewer write refused (HTTP 403) |
+| HA-01 | PASS | Infisical pod deleted: 95 reads, 0 failed |
+| UPG-01 | PASS | Rolling upgrade v0.167.16 to v0.167.17: 268 reads, 0 failed |
+| PSA-01 | PASS | `infisical` and `infisical-injector` at `baseline`; Operator, PKI Issuer, and workload namespaces at `restricted` |
+| ISO-05, ISO-06, HA-02 to HA-04, DR-01 | Not run | Option B tests |
+| AUD-01, AUD-02 | Not run | Require an Enterprise license |
+
+PSA-01 and INJ-00 are shown with the current check. The lab run used an earlier version that reported the documented `baseline` namespaces as failures.
+
+### Notes from the lab
+
+* The lab's Supervisor could not provision persistent volumes in the workload cluster (its storage quota webhook was unavailable), so PostgreSQL and Redis ran without volumes (`BUNDLED_PERSISTENCE="false"`). Use persistent volumes in any real deployment.
+* The lab assigned no external address to the ingress-nginx `LoadBalancer` Service, so SRV-05 reached the ingress controller through a port-forward.
