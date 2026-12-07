@@ -47,7 +47,7 @@ Validated on VMware Cloud Foundation 9.1.1 with vSphere Kubernetes Service 3.8 a
 | `manifests/tenants.yaml` | Example tenant namespaces and workload service accounts |
 | `manifests/infisical-values.yaml` | Helm values for `infisical-standalone` |
 | `manifests/infisical-gateway.yaml` | HTTPS Gateway, certificate, route, and PodDisruptionBudget for Infisical |
-| `manifests/infisical-probes-patch.yaml` | Startup and liveness probes for the Infisical Deployment |
+| `manifests/infisical-probes-patch.yaml` | Startup and liveness probes and a preStop delay for the Infisical Deployment |
 | `manifests/kubernetes-auth-reviewer.yaml` | Token reviewer for Infisical Kubernetes Auth |
 | `manifests/operator-static-secret.yaml` | Secrets Operator sync and an example Deployment |
 | `manifests/agent-injector-example.yaml` | Agent configuration and an example injected Deployment |

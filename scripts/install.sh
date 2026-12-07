@@ -148,24 +148,21 @@ EOF
 fi
 h repo add infisical-helm-charts https://dl.cloudsmith.io/public/infisical/helm-charts/helm/charts/ >/dev/null 2>&1 || true
 h repo update infisical-helm-charts >/dev/null || warn "helm repo update failed; using the cached index"
-# The upgrade test (UPG-01) may have moved the running image past the chart's appVersion.
-# Keep the newer tag so a re-run never downgrades a migrated database.
+# The upgrade test (UPG-01) moves the running image past the chart's appVersion. When no
+# tag is configured, keep the running one, so a re-run never downgrades a migrated database.
 running_tag="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://' || true)"
-upgraded_tag="$(state_get UPGRADED_IMAGE_TAG)"
-if [[ -z "${INFISICAL_IMAGE_TAG}" && -n "${upgraded_tag}" && "${running_tag}" == "${upgraded_tag}" ]]; then
-  sed -i.bak "s|^    tag: \"\"|    tag: \"${upgraded_tag}\"|" "${values}" && rm -f "${values}.bak"
-  info "keeping the upgraded image tag ${upgraded_tag}"
+if [[ -z "${INFISICAL_IMAGE_TAG}" && -n "${running_tag}" ]]; then
+  sed -i.bak "s|^    tag: \"\"|    tag: \"${running_tag}\"|" "${values}" && rm -f "${values}.bak"
+  info "keeping the running image tag ${running_tag}"
 fi
 h upgrade --install "${RELEASE}" infisical-helm-charts/infisical-standalone --version "${CHART_INFISICAL_VERSION}" \
   --namespace "${NS_INFISICAL}" -f "${values}" --timeout 10m >/dev/null
 info "values saved to ${values}"
 # The chart defines only a readiness probe, so a pod that hangs during startup is never
-# restarted. Add a startup probe (up to 10 minutes) and a liveness probe.
-k -n "${NS_INFISICAL}" patch deploy infisical-infisical-standalone-infisical --type=json -p='[
-  {"op":"add","path":"/spec/template/spec/containers/0/startupProbe","value":{"httpGet":{"path":"/api/status","port":8080},"periodSeconds":10,"failureThreshold":60,"timeoutSeconds":5}},
-  {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"httpGet":{"path":"/api/status","port":8080},"periodSeconds":20,"failureThreshold":6,"timeoutSeconds":5}}
-]' >/dev/null
-info "added startup and liveness probes"
+# restarted. Add a startup probe (up to 10 minutes), a liveness probe, and a preStop
+# delay that keeps a terminating pod serving until it has left the Service endpoints.
+k -n "${NS_INFISICAL}" patch deploy infisical-infisical-standalone-infisical --type=json --patch-file "${REPO_ROOT}/manifests/infisical-probes-patch.yaml" >/dev/null
+info "added startup and liveness probes and a preStop delay"
 if ! k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=900s; then
   k -n "${NS_INFISICAL}" logs -l component=infisical --tail=200 2>&1 | grep -E '"severity":"ERROR"' | jq -r '.err.message // .msg' 2>/dev/null | sort -u | head -5 | sed 's/^/    /'
   die "Infisical pods did not become ready"

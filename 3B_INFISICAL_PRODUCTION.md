@@ -9,7 +9,7 @@ Option B replaces the chart's bundled data stores with highly available ones and
 | Layer | Component | Configuration |
 |---|---|---|
 | Ingress | Gateway API (Envoy Gateway, or another controller running in the workload cluster), as in Option A | HTTPS with a certificate from a cert-manager CA |
-| Application | Infisical, 3 replicas | Spread across zones and nodes, PodDisruptionBudget (`maxUnavailable: 1`), startup and liveness probes |
+| Application | Infisical, 3 replicas | Spread across zones and nodes, PodDisruptionBudget (`maxUnavailable: 1`), startup and liveness probes, preStop delay |
 | Database | PostgreSQL 17 on CloudNativePG, 3 instances | Verified TLS (`sslmode=verify-full`), read-replica pool, separate audit-log database |
 | Cache and queues | Redis, 3 nodes with Sentinel | Password authentication |
 | Network | Default-deny NetworkPolicies | The Infisical API accepts traffic only from namespaces labeled `infisical.com/client=true` |

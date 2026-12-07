@@ -3,7 +3,7 @@
 Install Infisical with the `infisical-standalone` Helm chart, following [Infisical's Kubernetes Helm guide](https://infisical.com/docs/self-hosting/deployment-options/kubernetes-helm), with two changes for production use on VKS:
 
 * The chart's bundled ingress-nginx is disabled. It ships controller v1.1.0 (2021), and the ingress-nginx project is retired. Infisical is served over HTTPS through a Gateway API controller instead, with a certificate from cert-manager.
-* Infisical runs three replicas, one per node, with a PodDisruptionBudget and startup and liveness probes.
+* Infisical runs three replicas, one per node, with a PodDisruptionBudget, startup and liveness probes, and a preStop delay for clean rolling upgrades.
 
 The chart deploys PostgreSQL and Redis as single instances. For highly available data stores, see [Option B](3B_INFISICAL_PRODUCTION.md).
 
@@ -85,9 +85,9 @@ helm upgrade --install infisical infisical-helm-charts/infisical-standalone \
 
 The chart puts the PostgreSQL and Redis passwords in the Infisical Deployment's environment as plain values. Limit `get` on Deployments and Pods in the `infisical` namespace to administrators.
 
-### 5. Add startup and liveness probes
+### 5. Add probes and a preStop delay
 
-The chart defines a readiness probe only. Add startup and liveness probes so Kubernetes restarts a pod that stops responding:
+The chart defines a readiness probe only. Add startup and liveness probes so Kubernetes restarts a pod that stops responding, and a 10-second `preStop` delay so a terminating pod keeps serving until it has left the Service endpoints. Without the delay, some requests fail during a rolling upgrade.
 
 ```bash
 kubectl -n infisical patch deploy infisical-infisical-standalone-infisical \
