@@ -16,8 +16,8 @@ SC="$(storage_class_flag)"
 # ---------------------------------------------------------------------------
 if default_profile; then
   step "Namespaces (default profile)"
-  # VKS enforces the restricted Pod Security level by default; namespaces start there
-  # and install.sh records a delta for any documented component that needs more.
+  # Namespaces start at the restricted Pod Security level (stricter than the VKS default,
+  # baseline); install.sh records a delta for any documented component that needs more.
   ensure_namespace "${NS_INFISICAL}" restricted
   for ns in "${NS_APPS}" "${NS_APPS_B}"; do
     ensure_namespace "${ns}" restricted

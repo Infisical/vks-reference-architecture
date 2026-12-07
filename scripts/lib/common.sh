@@ -169,7 +169,9 @@ default_profile() { [[ "${INSTALL_PROFILE}" != "production" ]]; }
 # Checks a namespace for pods that Pod Security rejected. If any, relabels it to
 # baseline, restarts its workloads, and records a delta. Usage: relax_if_rejected NS ID
 relax_if_rejected() {
-  local ns="$1" id="$2" rejected
+  local ns="$1" id="$2" rejected level
+  level="$(k get namespace "${ns}" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
+  [[ "${level}" == "restricted" ]] || return 0
   rejected="$(k -n "${ns}" get events --field-selector reason=FailedCreate -o json 2>/dev/null \
     | jq -r '[.items[] | select(.message | test("violates PodSecurity")) | .involvedObject.name] | unique | join(", ")')"
   [[ -n "${rejected}" ]] || return 0

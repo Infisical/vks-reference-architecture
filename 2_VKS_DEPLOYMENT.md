@@ -65,4 +65,4 @@ All nodes report `Ready`, and the cert-manager controller, webhook, and cainject
 
 ### Pod Security
 
-VKS enforces the `restricted` Pod Security level in namespaces that don't set their own level. The steps that follow keep Infisical workloads at `restricted`, and call out the few components that need `baseline` or a system namespace.
+VKS 3.8 enforces the `baseline` Pod Security level in namespaces that don't set their own level. The steps that follow label namespaces explicitly: Infisical workloads run at `restricted`, and the guide calls out the few components that need `baseline` or a system namespace.

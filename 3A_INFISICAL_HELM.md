@@ -18,7 +18,7 @@ Install Infisical with the `infisical-standalone` Helm chart, following [Infisic
 kubectl apply -f manifests/infisical-namespace.yaml
 ```
 
-The namespace sets the `baseline` Pod Security level. The chart's bundled ingress-nginx controller and its admission job require `baseline`; under VKS's default `restricted` level they are rejected and `helm install` stops while waiting for the admission job. Infisical, PostgreSQL, and Redis meet `restricted`. To keep the namespace at `restricted`, set `ingress.nginx.enabled: false` in the values file and expose Infisical through a `LoadBalancer` Service or an existing ingress controller.
+The namespace enforces the `baseline` Pod Security level, which is also the VKS default. The chart's bundled ingress-nginx controller and its admission job require `baseline`. If you enforce `restricted`, they are rejected and `helm install` stops while waiting for the admission job. Infisical, PostgreSQL, and Redis meet `restricted`. To enforce `restricted`, set `ingress.nginx.enabled: false` in the values file and expose Infisical through a `LoadBalancer` Service or an existing ingress controller, such as the Contour add-on.
 
 ### 2. Create the root secrets
 

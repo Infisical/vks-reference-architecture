@@ -46,7 +46,7 @@ When `install.sh` has to change a documented step for VKS, it records the change
 
 ## Local testing
 
-`hack/kind/` creates a local cluster that behaves like VKS: `restricted` Pod Security by default, a tainted control plane, and three workers in three zones.
+`hack/kind/` creates a local cluster that behaves like VKS: `baseline` Pod Security by default, a tainted control plane, and three workers in three zones.
 
 ```bash
 make kind-up
