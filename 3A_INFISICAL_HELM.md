@@ -31,13 +31,13 @@ Every namespace enforces the `restricted` Pod Security level. Infisical, Postgre
 
 ### 2. Install a Gateway API controller
 
-VKS installs the Gateway API CRDs (v1.5.1 on VKS 3.8) as a standard package and manages them. Install only Envoy Gateway's own CRDs, then the controller without its copy of the Gateway API CRDs:
+VKS installs the Gateway API CRDs (v1.5.1 on VKS 3.8) as a standard package and manages them. Apply only Envoy Gateway's own CRDs (the CRD chart is too large to install as a Helm release), then install the controller without its copy of the Gateway API CRDs:
 
 ```bash
 kubectl create namespace envoy-gateway-system
 kubectl label namespace envoy-gateway-system pod-security.kubernetes.io/enforce=restricted
-helm upgrade --install envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm --version 1.8.6 \
-  --namespace envoy-gateway-system --set crds.gatewayAPI.enabled=false --set crds.envoyGateway.enabled=true
+helm template envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm --version 1.8.6 \
+  --set crds.gatewayAPI.enabled=false --set crds.envoyGateway.enabled=true | kubectl apply --server-side -f -
 helm upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version 1.8.6 \
   --namespace envoy-gateway-system --skip-crds --wait
 kubectl apply -f - <<'YAML'
@@ -52,23 +52,25 @@ Envoy Gateway 1.8 is the release built against Gateway API v1.5.1; later release
 
 ### 3. Create the root secrets
 
+Choose the image first. For the FIPS 140-3 image (Enterprise), the encryption key must be 256 bits, base64-encoded, and the license must include FIPS; set `infisical.image.repository: infisical/infisical-fips` in the values file in Step 4. For the standard image, use a 128-bit hex key.
+
 ```bash
-cat > infisical-secrets.env <<ENV
+umask 077
+dir="$(mktemp -d)"
+cat > "${dir}/infisical-secrets.env" <<ENV
 ENCRYPTION_KEY=$(openssl rand -hex 16)
 AUTH_SECRET=$(openssl rand -base64 32)
 SITE_URL=https://infisical.example.com
 ALLOW_INTERNAL_IP_CONNECTIONS=true
 ENV
-kubectl -n infisical create secret generic infisical-secrets --from-env-file=infisical-secrets.env
+# FIPS image: replace the ENCRYPTION_KEY line with ENCRYPTION_KEY=$(openssl rand -base64 32)
+# Enterprise license: append LICENSE_KEY=<license-key>
+kubectl -n infisical create secret generic infisical-secrets --from-env-file="${dir}/infisical-secrets.env"
 ```
 
-Move `infisical-secrets.env` into a secrets manager, then delete it. A database backup cannot be decrypted without `ENCRYPTION_KEY`.
+Store a copy of `ENCRYPTION_KEY` in a secrets manager, then delete the directory (`rm -r "${dir}"`). A database backup cannot be decrypted without the key.
 
 `ALLOW_INTERNAL_IP_CONNECTIONS=true` lets Infisical call the Kubernetes TokenReview API at `kubernetes.default.svc`, which Kubernetes Auth in [Step 4](4_WORKLOAD_INTEGRATIONS.md) uses. Infisical blocks connections to private addresses by default, and the setting allows them instance-wide.
-
-For an Enterprise license, add `LICENSE_KEY=<license-key>` to the file.
-
-For the FIPS 140-3 image (Enterprise), generate the key with `openssl rand -base64 32` (FIPS mode requires a 256-bit key) and set `infisical.image.repository: infisical/infisical-fips`. The FIPS image requires a license that includes FIPS.
 
 ### 4. Install the chart
 
@@ -93,7 +95,22 @@ kubectl -n infisical patch deploy infisical-infisical-standalone-infisical \
 kubectl -n infisical rollout status deploy/infisical-infisical-standalone-infisical
 ```
 
-### 6. Expose Infisical over HTTPS
+### 6. Create the first administrator
+
+Bootstrap before Infisical is reachable through the Gateway, through a port-forward so the password stays on your machine:
+
+```bash
+kubectl -n infisical port-forward svc/infisical-infisical-standalone-infisical 8080:8080 >/dev/null &
+until curl -sf http://127.0.0.1:8080/api/status >/dev/null; do sleep 1; done
+curl -s -X POST http://127.0.0.1:8080/api/v1/admin/bootstrap -H 'Content-Type: application/json' --data-binary @- <<'JSON'
+{"email":"admin@example.com","password":"<password>","organization":"example-org"}
+JSON
+kill %1
+```
+
+The response contains an instance-admin token. Store it in a secrets manager, and revoke it once setup is complete.
+
+### 7. Expose Infisical over HTTPS
 
 Edit `manifests/infisical-gateway.yaml`: set the hostname and your `ClusterIssuer`.
 
@@ -104,19 +121,6 @@ kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-
 ```
 
 The Gateway's Service has an `EXTERNAL-IP` from the VKS load balancer. Create a DNS record for `infisical.example.com` that points to it.
-
-### 7. Create the first administrator
-
-Bootstrap before the instance is reachable by others, through a port-forward so the password stays on your machine:
-
-```bash
-kubectl -n infisical port-forward svc/infisical-infisical-standalone-infisical 8080:8080 &
-curl -s -X POST http://127.0.0.1:8080/api/v1/admin/bootstrap \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"admin@example.com","password":"<password>","organization":"example-org"}'
-```
-
-The response contains an instance-admin token. Store it in a secrets manager, and revoke it once setup is complete.
 
 ### 8. Verify
 

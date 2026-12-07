@@ -109,7 +109,7 @@ probe_stop() {
   # Prints "<total> <failed> <longest-failure-seconds> <first-code> <last-code>".
   awk 'NF==2 { total++; if (total==1) first=$2; lastcode=$2
                if ($2 != "200") { failed++; if (!start) start=$1; failend=$1 }
-               else if (start) { gap=failend-start+1; if (gap>max) max=gap; start=0 } }
+               else if (start) { gap=$1-start; if (gap>max) max=gap; start=0 } }
        END { if (start) { gap=failend-start+1; if (gap>max) max=gap }
              printf "%d %d %d %s %s\n", total, failed+0, max+0, (first==""?"none":first), (lastcode==""?"none":lastcode) }' "${EVIDENCE_DIR}/${name}.log"
 }
@@ -140,8 +140,9 @@ if want ROT; then
   csi_pod="$(newest_pod "${NS_APPS}" app=payments-worker)"
   inj_pod="$(newest_pod "${NS_APPS_B}" app=checkout-web)"
   set_secret /database DB_PASSWORD "${new}"
-  api PATCH /api/v4/secrets/DB_PASSWORD "$(jq -cn --arg p "${checkout_project}" --arg v "${inj_new}" '{projectId:$p, environment:"prod", secretPath:"/database", secretValue:$v}')" >/dev/null
   t0=${SECONDS}
+  api PATCH /api/v4/secrets/DB_PASSWORD "$(jq -cn --arg p "${checkout_project}" --arg v "${inj_new}" '{projectId:$p, environment:"prod", secretPath:"/database", secretValue:$v}')" >/dev/null
+  t1=${SECONDS}
   info "DB_PASSWORD rotated in both projects at $(date -u +%H:%M:%S)"
   op_secs=-1; csi_secs=-1; inj_secs=-1
   [[ -n "${csi_pod}" ]] || csi_secs=skip
@@ -149,7 +150,7 @@ if want ROT; then
   while (( SECONDS - t0 < 300 )); do
     if [[ "${op_secs}" == -1 ]] && [[ "$(k -n "${NS_APPS}" get secret payments-api-env -o jsonpath='{.data.DB_PASSWORD}' | base64 -d)" == "${new}" ]]; then op_secs=$((SECONDS - t0)); fi
     if [[ "${csi_secs}" == -1 ]] && [[ "$(k -n "${NS_APPS}" exec "${csi_pod}" -- cat /mnt/secrets/db-password 2>/dev/null)" == "${new}" ]]; then csi_secs=$((SECONDS - t0)); fi
-    if [[ "${inj_secs}" == -1 ]] && [[ "$(k -n "${NS_APPS_B}" exec "${inj_pod}" -c app -- grep '^DB_PASSWORD=' /infisical/secrets 2>/dev/null)" == "DB_PASSWORD=${inj_new}" ]]; then inj_secs=$((SECONDS - t0)); fi
+    if [[ "${inj_secs}" == -1 ]] && [[ "$(k -n "${NS_APPS_B}" exec "${inj_pod}" -c app -- grep '^DB_PASSWORD=' /infisical/secrets 2>/dev/null)" == "DB_PASSWORD=${inj_new}" ]]; then inj_secs=$((SECONDS - t1)); fi
     [[ "${op_secs}" != -1 && "${csi_secs}" != -1 && "${inj_secs}" != -1 ]] && break
     sleep 2
   done
@@ -359,7 +360,7 @@ elif want DR; then
     printf 'ENCRYPTION_KEY=%s\nAUTH_SECRET=%s\nSITE_URL=http://localhost:8080\nTELEMETRY_ENABLED=false\n' "${ENCRYPTION_KEY}" "${AUTH_SECRET}"
     printf 'DB_CONNECTION_URI=postgresql://infisical:%s@dr-db-rw.dr-restore.svc:5432/infisical\n' "${DR_PW}"
     printf 'REDIS_URL=redis://dr-redis.dr-restore.svc:6379\n'
-    [[ -n "${INFISICAL_LICENSE_KEY:-}" ]] && printf 'LICENSE_KEY=%s\n' "${INFISICAL_LICENSE_KEY}"
+    if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then printf 'LICENSE_KEY=%s\n' "${INFISICAL_LICENSE_KEY}"; fi
   } | secret_apply dr-restore dr-infisical-env
   k apply -f - >/dev/null <<EOF
 apiVersion: postgresql.cnpg.io/v1
@@ -420,7 +421,7 @@ EOF
     ids_current="$(live_get "/api/v2/organizations/$(state_get ORG_ID)/identity-memberships" | jq -c '[.identityMemberships[].identity.id] | sort' 2>/dev/null || echo none)"
     kill "${pf}" 2>/dev/null || true
     n="$(jq length <<<"${current}" 2>/dev/null || echo 0)"
-    if [[ "${restored}" == "${current}" && "${n}" -gt 0 && "${ids_restored}" == "${ids_current}" ]]; then
+    if [[ "${restored}" == "${current}" && "${n}" -gt 0 && "${ids_restored}" == "${ids_current}" && "${ids_current}" == \[\"* ]]; then
       record DR-01 PASS "restored database decrypts with the escrowed ENCRYPTION_KEY; all ${n} payments secrets and the identity list match" "backup ${dump##*/}"
     else
       record DR-01 FAIL "restored instance does not match the live one" "secrets match: $([[ "${restored}" == "${current}" ]] && echo yes || echo no); identities match: $([[ "${ids_restored}" == "${ids_current}" ]] && echo yes || echo no)"
@@ -445,8 +446,9 @@ if want AUD; then
     jwt="$(k -n "${NS_APPS}" create token payments-app --audience infisical --duration=10m)"
     tok="$(jq -cn --arg i "${PAYMENTS_ID}" --arg j "${jwt}" '{identityId:$i, jwt:$j}' \
       | curl -sf -X POST "${API_URL}/api/v1/auth/kubernetes-auth/login" -H 'Content-Type: application/json' --data-binary @- | jq -r .accessToken)"
-    curl_token "${tok}" -sf -o /dev/null "${API_URL}/api/v4/secrets/API_KEY?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/" \
-      || record AUD-01 FAIL "the payments identity could not read API_KEY"
+    if ! curl_token "${tok:-none}" -sf -o /dev/null "${API_URL}/api/v4/secrets/API_KEY?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/"; then
+      record AUD-01 FAIL "the payments identity could not read API_KEY, so there is no event to look for"
+    else
     sql="select \"eventType\", actor, \"actorMetadata\"->>'identityId', \"createdAt\" from audit_logs
          where \"eventType\" = 'get-secret' and actor = 'identity' and \"actorMetadata\"->>'identityId' = '${PAYMENTS_ID}'
            and \"createdAt\" >= '${marker}' order by \"createdAt\" desc limit 5"
@@ -465,6 +467,7 @@ if want AUD; then
     echo "${found}" > "${EVIDENCE_DIR}/audit-identity-read.tsv"
     [[ -n "${found}" ]] && record AUD-01 PASS "a secret read by the payments machine identity is in the audit log, attributed to that identity" "$(head -1 <<<"${found}" | cut -f1,3)" \
       || record AUD-01 FAIL "no get-secret event for identity ${PAYMENTS_ID} after ${marker}"
+    fi
   fi
   if [[ -z "${INFISICAL_LICENSE_KEY:-}" ]]; then
     record AUD-02 SKIP "audit log streaming to a SIEM needs an enterprise license"
@@ -516,6 +519,7 @@ if want PSA; then
   # Every namespace the kit uses, with the level the guide documents for it. kube-system
   # (CSI driver and provider) and the cert-manager add-on namespace are platform-managed
   # and listed for the record only.
+  PSA_VERSION="v$(k version -o json | jq -r '.serverVersion.minor' | tr -dc '0-9' | sed 's/^/1./')"
   CM_NS="$(k get deploy -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)"
   expected=("${NS_INFISICAL}=restricted" "${NS_GATEWAY}=restricted" "${NS_OPERATOR}=restricted" "${NS_APPS}=restricted"
             "${NS_APPS_B}=restricted" "infisical-pki-issuer=restricted" "infisical-injector=$(state_get INJECTOR_PSA_LEVEL)")
@@ -531,7 +535,14 @@ if want PSA; then
       violating="-"
       if [[ "${want_level}" != platform ]]; then
         # A server-side dry run lists running pods that would violate the expected level.
-        violating="$(k label --dry-run=server --overwrite namespace "${ns}" "pod-security.kubernetes.io/enforce=${want_level}" 2>&1 | grep -ci 'violate' || true)"
+        # Admission skips the check when the policy is unchanged, so the dry run also pins
+        # the policy version, which differs from the namespace's (unset = latest).
+        if dry="$(k label --dry-run=server --overwrite namespace "${ns}" "pod-security.kubernetes.io/enforce=${want_level}" \
+                  "pod-security.kubernetes.io/enforce-version=${PSA_VERSION}" 2>&1)"; then
+          violating="$(grep -ci 'violate' <<<"${dry}" || true)"
+        else
+          violating="error"
+        fi
       fi
       printf '%s\t%s\t%s\t%s\t%s\n' "${ns}" "${level:-unset}" "${want_level}" "${pods}" "${violating}"
     done

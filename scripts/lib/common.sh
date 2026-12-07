@@ -77,7 +77,7 @@ secret_apply() {
   local ns="$1" name="$2" type="${3:-Opaque}"
   jq -Rn --arg ns "${ns}" --arg name "${name}" --arg type "${type}" '
     {apiVersion: "v1", kind: "Secret", type: $type, metadata: {name: $name, namespace: $ns},
-     stringData: ([inputs | select(length > 0) | capture("^(?<key>[^=]+)=(?<value>.*)$")] | from_entries)}' \
+     stringData: ([inputs | select(length > 0) | (capture("^(?<key>[A-Za-z0-9_.-]+)=(?<value>.*)$") // error("secret_apply: line without KEY= (multiline values are not supported)"))] | from_entries)}' \
     | k apply -f - >/dev/null
 }
 
@@ -149,7 +149,7 @@ INTERNAL_URL="http://infisical-infisical-standalone-infisical.${NS_INFISICAL}.sv
 # never reused. It is closed when the script exits.
 api_connect() {
   local pidfile="${STATE_DIR}/port-forward.pid"
-  if [[ -f "${pidfile}" ]] && kill -0 "$(cat "${pidfile}")" 2>/dev/null \
+  if [[ -f "${pidfile}" ]] && pf_is_ours "$(cat "${pidfile}")" \
      && curl -sf --max-time 5 "${API_URL}/api/status" >/dev/null 2>&1; then
     return
   fi
@@ -161,8 +161,12 @@ api_connect() {
   port_forward "${NS_INFISICAL}" svc/infisical-infisical-standalone-infisical "${API_LOCAL_PORT}:8080" > "${pidfile}"
   wait_until 30 curl -sf "${API_URL}/api/status" || die "could not reach Infisical through port-forward"
 }
+# True when PID is a running kubectl port-forward to the Infisical service.
+pf_is_ours() { grep -q "port-forward svc/infisical-infisical-standalone-infisical ${API_LOCAL_PORT}:8080" <<<"$(ps -p "$1" -o args= 2>/dev/null)"; }
 api_disconnect() {
-  [[ -f "${STATE_DIR}/port-forward.pid" ]] && kill "$(cat "${STATE_DIR}/port-forward.pid")" 2>/dev/null || true
+  if [[ -f "${STATE_DIR}/port-forward.pid" ]] && pf_is_ours "$(cat "${STATE_DIR}/port-forward.pid")"; then
+    kill "$(cat "${STATE_DIR}/port-forward.pid")" 2>/dev/null || true
+  fi
   rm -f "${STATE_DIR}/port-forward.pid"
 }
 

@@ -13,7 +13,7 @@ help: ## Show the available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 all: preflight platform install configure integrations ## Install, validate, and write the report (exits non-zero if a test fails)
-	@rc=0; $(SCRIPTS)/validate.sh || rc=$$?; $(SCRIPTS)/report.sh; exit $$rc
+	@rc=0; $(SCRIPTS)/validate.sh || rc=$$?; $(SCRIPTS)/report.sh || rc=$$?; exit $$rc
 
 preflight: ## Record cluster facts, Pod Security defaults, and outbound access
 	@$(SCRIPTS)/preflight.sh

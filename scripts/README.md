@@ -40,6 +40,10 @@ export INFISICAL_LICENSE_KEY=<license-key>
 | `report.sh` | `make report` | Writes `$STATE_DIR/evidence/ra-evidence.md` for the current run |
 | `teardown.sh` | `make teardown` | Removes what the scripts installed; leaves CRDs and components that were already on the cluster. `ARGS=--purge-state` also deletes local state |
 
+## Air-gapped clusters
+
+`mirror-images.sh` lists the images the kit deploys and copies them to `MIRROR_REGISTRY`, and the scripts point Infisical, its bundled data stores, the integrations, and the CSI driver at the mirror. An air-gapped install also needs the Helm charts mirrored and Envoy Gateway's controller and proxy images overridden. That path has not been validated.
+
 ## State and evidence
 
 Generated credentials, a copy of `ENCRYPTION_KEY`, and test evidence are written to `STATE_DIR` (default `~/.vks-validation`, mode 700). Move the key into a secrets manager and delete the directory when you are done. Secrets are passed to `kubectl` and `curl` on stdin or in private files, not on the command line.

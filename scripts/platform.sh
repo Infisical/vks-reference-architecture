@@ -88,8 +88,10 @@ if [[ -z "${GATEWAY_CLASS}" ]]; then
     # the Gateway API CRDs out.
     gwapi="$(k get crd gateways.gateway.networking.k8s.io -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}')"
     info "using the cluster's Gateway API CRDs (${gwapi:-unknown version})"
-    h upgrade --install envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" \
-      --namespace envoy-gateway-system --set crds.gatewayAPI.enabled=false --set crds.envoyGateway.enabled=true >/dev/null
+    # The CRD chart is larger than a Helm release can store, so render and apply it.
+    h template envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" \
+      --set crds.gatewayAPI.enabled=false --set crds.envoyGateway.enabled=true 2>/dev/null \
+      | k apply --server-side -f - >/dev/null
     h upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" \
       --namespace envoy-gateway-system --skip-crds --wait --timeout 5m >/dev/null
   else
@@ -160,8 +162,7 @@ h upgrade --install cnpg cnpg/cloudnative-pg --namespace cnpg-system --version "
 info "CloudNativePG operator ready"
 
 DB_PASSWORD="$(state_get_or_create DB_PASSWORD 'rand_hex 24')"
-k -n "${NS_DATA}" create secret generic infisical-db-owner --type=kubernetes.io/basic-auth \
-  --from-literal=username=infisical --from-literal=password="${DB_PASSWORD}" --dry-run=client -o yaml | k apply -f - >/dev/null
+printf 'username=infisical\npassword=%s\n' "${DB_PASSWORD}" | secret_apply "${NS_DATA}" infisical-db-owner kubernetes.io/basic-auth
 
 k apply -f - >/dev/null <<EOF
 apiVersion: postgresql.cnpg.io/v1
@@ -205,8 +206,7 @@ k -n "${NS_DATA}" get pods -l cnpg.io/cluster=infisical-db -L role -o wide | sed
 # ---------------------------------------------------------------------------
 step "Redis with Sentinel (${REDIS_REPLICAS} nodes)"
 REDIS_PASSWORD="$(state_get_or_create REDIS_PASSWORD 'rand_hex 24')"
-k -n "${NS_DATA}" create secret generic infisical-redis --from-literal=redis-password="${REDIS_PASSWORD}" \
-  --dry-run=client -o yaml | k apply -f - >/dev/null
+printf 'redis-password=%s\n' "${REDIS_PASSWORD}" | secret_apply "${NS_DATA}" infisical-redis
 h upgrade --install redis oci://registry-1.docker.io/bitnamicharts/redis --version "${CHART_REDIS_VERSION}" \
   --namespace "${NS_DATA}" \
   --set global.security.allowInsecureImages=true \

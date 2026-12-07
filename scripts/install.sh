@@ -171,8 +171,15 @@ if ! k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone
   die "Infisical pods did not become ready"
 fi
 
-step "PodDisruptionBudget and HTTPRoute"
+step "PodDisruptionBudget"
 k apply -f - >/dev/null <<EOF
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: infisical, namespace: ${NS_INFISICAL}}
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {component: infisical}}
+EOF
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata: {name: infisical, namespace: ${NS_INFISICAL}}
@@ -196,7 +203,8 @@ api_connect
 if [[ -z "$(state_get ADMIN_TOKEN)" ]]; then
   ADMIN_PASSWORD="$(state_get_or_create ADMIN_PASSWORD 'rand_b64 24')"
   # Bootstrap over the port-forward, so the password never crosses the network.
-  resp="$(jq -cn --arg e "${INFISICAL_ADMIN_EMAIL}" --arg p "${ADMIN_PASSWORD}" --arg o "${INFISICAL_ORG_NAME}" '{email:$e,password:$p,organization:$o}' \
+  export ADMIN_PASSWORD
+  resp="$(jq -cn --arg e "${INFISICAL_ADMIN_EMAIL}" --arg o "${INFISICAL_ORG_NAME}" '{email:$e,password:env.ADMIN_PASSWORD,organization:$o}' \
     | curl -sf -X POST "${API_URL}/api/v1/admin/bootstrap" -H 'Content-Type: application/json' --data-binary @-)" \
     || die "bootstrap failed. If the instance was already set up, put ADMIN_TOKEN and ORG_ID in ${STATE_DIR}/credentials.env"
   state_set ADMIN_TOKEN "$(jq -r .identity.credentials.token <<<"${resp}")"
@@ -208,6 +216,21 @@ else
   info "already bootstrapped"
 fi
 ORG_ID="$(state_get ORG_ID)"
+
+# Publish the route only after the first administrator exists, so nobody else can
+# bootstrap the instance through the Gateway.
+step "HTTPRoute"
+k apply -f - >/dev/null <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: infisical, namespace: ${NS_INFISICAL}}
+spec:
+  parentRefs: [{name: infisical, namespace: ${NS_GATEWAY}, sectionName: https}]
+  hostnames: ["${INFISICAL_HOSTNAME}"]
+  rules:
+    - backendRefs: [{name: infisical-infisical-standalone-infisical, port: 8080}]
+EOF
+info "https://${INFISICAL_HOSTNAME} routed to Infisical"
 
 step "Verify"
 cfg="$(api GET /api/v1/admin/config)"
@@ -247,8 +270,10 @@ else
     target_ip=127.0.0.1; port=18443; via="through a port-forward to the Gateway Service (the load balancer assigned no address)"
   fi
   tls=(--cacert "${STATE_DIR}/lab-root-ca.pem" --resolve "${INFISICAL_HOSTNAME}:${port}:${target_ip}")
-  if curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}:${port}/api/status" -o "${EVIDENCE_DIR}/status-via-gateway.json" \
-     && curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}:${port}/" | grep -qi '<html'; then
+  # The Gateway needs a few seconds to program a new route.
+  if wait_until 90 curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}:${port}/api/status" -o "${EVIDENCE_DIR}/status-via-gateway.json" \
+     && curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}:${port}/" -o "${EVIDENCE_DIR}/ui-via-gateway.html" \
+     && grep -qi '<html' "${EVIDENCE_DIR}/ui-via-gateway.html"; then
     record SRV-05 PASS "UI and API served over HTTPS through the Gateway, certificate verified against the internal CA" "${via}"
   else
     record SRV-05 FAIL "HTTPS through the Gateway failed" "${via}"

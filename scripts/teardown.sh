@@ -5,6 +5,7 @@
 # state directory (credentials, escrowed keys, evidence) unless --purge-state is passed.
 source "$(dirname "$0")/lib/common.sh"
 
+bind_state_to_cluster
 echo "This deletes Infisical, its databases, and all test workloads from context '${KUBE_CONTEXT:-$(kubectl config current-context)}'."
 read -r -p "Type 'delete' to continue: " answer
 [[ "${answer}" == delete ]] || die "cancelled"
@@ -24,7 +25,7 @@ step "Helm releases"
 rels=("infisical-pki-issuer:infisical-pki-issuer" "infisical-csi-provider:kube-system" "csi:kube-system"
       "infisical-agent-injector:infisical-injector" "infisical-operator:${NS_OPERATOR}" "infisical:${NS_INFISICAL}")
 default_profile || rels+=("redis:${NS_DATA}" "cnpg:cnpg-system")
-[[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]] && rels+=("envoy-gateway:envoy-gateway-system" "envoy-gateway-crds:envoy-gateway-system")
+[[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]] && rels+=("envoy-gateway:envoy-gateway-system")
 [[ "$(state_get INSTALLED_CERT_MANAGER)" == true ]] && rels+=("cert-manager:cert-manager")
 for rel in "${rels[@]}"; do
   h uninstall "${rel%%:*}" -n "${rel##*:}" --wait --timeout 5m >/dev/null 2>&1 && info "uninstalled ${rel%%:*}" || true

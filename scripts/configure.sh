@@ -19,7 +19,7 @@ once() {
   local key="$1" path="$2"; shift 2
   local existing; existing="$(state_get "${key}")"
   if [[ -n "${existing}" ]]; then echo "${existing}"; return; fi
-  local id; id="$(api "$@" | jq -r "${path}")"
+  local id; id="$(api "$@" | jq -r "${path}")" || die "could not create ${key}"
   [[ -n "${id}" && "${id}" != null ]] || die "could not create ${key}"
   state_set "${key}" "${id}"; echo "${id}"
 }
@@ -36,14 +36,14 @@ seed_project() {
   if [[ -n "$(state_get "SEEDED_${2}")" ]]; then info "project ${team} (${pid}) already seeded" >&2; echo "${pid}"; return; fi
   # Each step is recorded, so a re-run after a partial failure resumes where it stopped.
   if [[ -z "$(state_get "SEEDED_${2}_FOLDER")" ]]; then
-    api POST /api/v2/folders "$(jq -cn --arg p "${pid}" '{projectId:$p, environment:"prod", name:"database"}')" >/dev/null
+    api POST /api/v2/folders "$(jq -cn --arg p "${pid}" '{projectId:$p, environment:"prod", name:"database"}')" >/dev/null || return 1
     state_set "SEEDED_${2}_FOLDER" "done"
   fi
   local name value path
   while IFS='|' read -r path name value; do
     [[ -n "$(state_get "SEEDED_${2}_${name}")" ]] && continue
     api POST "/api/v4/secrets/${name}" "$(jq -cn --arg p "${pid}" --arg v "${value}" --arg sp "${path}" \
-      '{projectId:$p, environment:"prod", secretPath:$sp, secretValue:$v}')" >/dev/null
+      '{projectId:$p, environment:"prod", secretPath:$sp, secretValue:$v}')" >/dev/null || return 1
     state_set "SEEDED_${2}_${name}" "done"
   done <<EOF
 /|API_KEY|${team}-api-$(rand_hex 8)
@@ -55,8 +55,8 @@ EOF
   info "project ${team} (${pid}): 4 secrets in prod" >&2
   echo "${pid}"
 }
-PAYMENTS_PROJECT="$(seed_project payments PAYMENTS | tail -1)"
-CHECKOUT_PROJECT="$(seed_project checkout CHECKOUT | tail -1)"
+PAYMENTS_PROJECT="$(seed_project payments PAYMENTS | tail -1)" || die "seeding the payments project failed"
+CHECKOUT_PROJECT="$(seed_project checkout CHECKOUT | tail -1)" || die "seeding the checkout project failed"
 
 # ---------------------------------------------------------------------------
 step "Workload service accounts and token reviewer"
@@ -82,7 +82,7 @@ EOF
 reviewer_token() { k -n "${NS_INFISICAL}" get secret infisical-token-reviewer -o jsonpath='{.data.token}'; }
 has_reviewer_token() { [[ -n "$(reviewer_token)" ]]; }
 wait_until 30 has_reviewer_token || die "reviewer token was not issued"
-REVIEWER_JWT="$(reviewer_token | base64 -d)"
+REVIEWER_JWT="$(reviewer_token | base64 -d)"; export REVIEWER_JWT
 info "token reviewer ${NS_INFISICAL}/infisical-token-reviewer bound to system:auth-delegator"
 
 # ---------------------------------------------------------------------------
@@ -97,8 +97,8 @@ make_identity() {
   if [[ "${current}" != "reviewer;aud=${audience}" ]]; then
     local method=POST; [[ -n "${current}" ]] && method=PATCH
     api "${method}" "/api/v1/auth/kubernetes-auth/identities/${iid}" "$(jq -cn \
-      --arg host "${K8S_HOST}" --arg ca "${K8S_CA}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" --arg jwt "${REVIEWER_JWT}" \
-      '{kubernetesHost:$host, caCert:$ca, verifyTlsCertificate:true, tokenReviewMode:"api", tokenReviewerJwt:$jwt,
+      --arg host "${K8S_HOST}" --arg ca "${K8S_CA}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
+      '{kubernetesHost:$host, caCert:$ca, verifyTlsCertificate:true, tokenReviewMode:"api", tokenReviewerJwt:env.REVIEWER_JWT,
         allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
         accessTokenTTL:3600, accessTokenMaxTTL:86400}')" >/dev/null
     state_set "K8SAUTH_${key}" "reviewer;aud=${audience}"
