@@ -23,6 +23,11 @@ NS_OPERATOR="infisical-operator"
 NS_APPS="team-payments"
 NS_APPS_B="team-checkout"
 
+# Local checks (port-forwards on 127.0.0.1, the Infisical hostname pinned with --resolve)
+# must not go through a corporate HTTP proxy that the client VM may have configured.
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,${INFISICAL_HOSTNAME}"
+export no_proxy="${NO_PROXY}"
+
 EVIDENCE_DIR="${STATE_DIR}/evidence"
 mkdir -p "${STATE_DIR}" "${EVIDENCE_DIR}"
 chmod 700 "${STATE_DIR}"
@@ -211,14 +216,15 @@ record() {
   [[ "${result}" == FAIL ]] && TESTS_FAILED=$((TESTS_FAILED + 1))
   return 0
 }
-# A script that recorded a FAIL exits non-zero, so make and CI see the failure.
+# A script that recorded a FAIL exits with status 3 (a hard error exits 1), so make all
+# can finish the remaining stages and the report, and still exit non-zero.
 TESTS_FAILED=0
 on_exit() {
   local rc=$?
   api_disconnect
   if (( rc == 0 && TESTS_FAILED > 0 )); then
     printf '%s    %s test(s) failed; see %s%s\n' "${c_red}" "${TESTS_FAILED}" "${EVIDENCE_DIR}/results.tsv" "${c_reset}" >&2
-    exit 1
+    exit 3
   fi
 }
 trap on_exit EXIT

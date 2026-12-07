@@ -12,8 +12,13 @@ SCRIPTS := scripts
 help: ## Show the available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-all: preflight platform install configure integrations ## Install, validate, and write the report (exits non-zero if a test fails)
-	@rc=0; $(SCRIPTS)/validate.sh || rc=$$?; $(SCRIPTS)/report.sh || rc=$$?; exit $$rc
+# Stages that record a failed test exit 3: the run continues and exits non-zero at the end.
+# Any other error stops the run.
+all: ## Install, validate, and write the report (exits non-zero if a test fails)
+	@rc=0; for stage in preflight platform install configure integrations validate; do \
+	  $(SCRIPTS)/$$stage.sh; status=$$?; \
+	  if [ $$status -eq 3 ]; then rc=3; elif [ $$status -ne 0 ]; then exit $$status; fi; \
+	done; $(SCRIPTS)/report.sh || rc=$$?; exit $$rc
 
 preflight: ## Record cluster facts, Pod Security defaults, and outbound access
 	@$(SCRIPTS)/preflight.sh
