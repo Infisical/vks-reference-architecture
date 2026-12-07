@@ -76,7 +76,7 @@ A probe pod reads a secret twice a second with Kubernetes Auth during each test 
 
 ## Results
 
-Validated on December 6, 2026 in the Broadcom VKS validation lab with Option A (`make all`, default profile, no license).
+Validated on December 6, 2026 in the Broadcom VKS validation lab with Option A (`make all`, default profile), then with an Enterprise license added to the same deployment for the license and audit tests.
 
 ### Environment
 
@@ -97,6 +97,7 @@ Validated on December 6, 2026 in the Broadcom VKS validation lab with Option A (
 |---|---|---|
 | SRV-02 | PASS | 3 of 3 Infisical replicas ready |
 | SRV-03 | PASS | One replica on each of the 3 workers |
+| SRV-04 | PASS | Enterprise license active |
 | SRV-05 | PASS | UI and API over HTTPS through the Gateway, certificate verified; reached through a port-forward to the Gateway Service (see notes) |
 | OP-01, OP-02 | PASS | Operator synced the project into a Secret; the workload started with it under `restricted` |
 | INJ-00 | PASS | Injector controller ready at `baseline` (it sets no security context, so `restricted` rejects it) |
@@ -114,9 +115,10 @@ Validated on December 6, 2026 in the Broadcom VKS validation lab with Option A (
 | HA-01 | PASS | Ready Infisical pod deleted: 94 reads, 0 failed |
 | UPG-01 | PASS | Rolling upgrades v0.167.17 to v0.167.18 (275 reads, 0 failed) and v0.167.18 to v0.167.19 (278 reads, 0 failed). See notes |
 | PSA-01 | PASS | Every namespace at its documented level, no running pod violating it: `infisical`, `infisical-gateway`, `envoy-gateway-system`, `infisical-operator`, `infisical-pki-issuer`, and both tenant namespaces at `restricted`; `infisical-injector` at `baseline` |
-| SRV-01, SRV-04 | Not run | Standard image, no license |
+| AUD-01 | PASS | A secret read by the payments machine identity is in the audit log, attributed to that identity |
+| AUD-02 | PASS | Audit events stream to an HTTP collector (stands in for a SIEM) |
+| SRV-01 | Not run | Standard image (the FIPS image needs a separate install) |
 | ISO-05, ISO-06, HA-02 to HA-04, DR-01 | Not run | Option B tests |
-| AUD-01, AUD-02 | Not run | Require an Enterprise license |
 
 Rotation times are single samples. They depend on the Operator resync interval, the CSI driver's remount cycle, and the agent's 60-second polling interval.
 
