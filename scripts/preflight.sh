@@ -80,15 +80,23 @@ k delete namespace "${probe_ns}" --wait=false >/dev/null
 
 if [[ -n "${SUPERVISOR_CONTEXT}" && -n "${VKS_CLUSTER_NAME}" ]]; then
   step "Supervisor: cluster definition"
-  kubectl --context "${SUPERVISOR_CONTEXT}" get cluster -A -o json \
-    | jq --arg n "${VKS_CLUSTER_NAME}" '.items[] | select(.metadata.name==$n) | del(.metadata.managedFields, .metadata.uid, .metadata.resourceVersion, .metadata.generation, .metadata.creationTimestamp, .status)' \
-    > "${EVIDENCE_DIR}/vks-cluster.json"
+  # Cluster names are unique only within a vSphere Namespace: use VKS_CLUSTER_NAMESPACE
+  # when set, and refuse to guess when the name matches more than one cluster.
+  clusters="$(kubectl --context "${SUPERVISOR_CONTEXT}" get cluster ${VKS_CLUSTER_NAMESPACE:+-n "${VKS_CLUSTER_NAMESPACE}"} ${VKS_CLUSTER_NAMESPACE:--A} -o json \
+    | jq --arg n "${VKS_CLUSTER_NAME}" '[.items[] | select(.metadata.name==$n)]')"
+  case "$(jq length <<<"${clusters}")" in
+    1) jq '.[0] | del(.metadata.managedFields, .metadata.uid, .metadata.resourceVersion, .metadata.generation, .metadata.creationTimestamp, .status)' \
+         <<<"${clusters}" > "${EVIDENCE_DIR}/vks-cluster.json" ;;
+    0) warn "no cluster named ${VKS_CLUSTER_NAME} on the Supervisor"; rm -f "${EVIDENCE_DIR}/vks-cluster.json" ;;
+    *) warn "more than one cluster named ${VKS_CLUSTER_NAME}; set VKS_CLUSTER_NAMESPACE"; rm -f "${EVIDENCE_DIR}/vks-cluster.json" ;;
+  esac
+  rm -f "${EVIDENCE_DIR}/vks-cluster.yaml"
   # Convert to YAML for the reference architecture when PyYAML is available.
-  if python3 -c 'import yaml' 2>/dev/null; then
+  if [[ -f "${EVIDENCE_DIR}/vks-cluster.json" ]] && python3 -c 'import yaml' 2>/dev/null; then
     python3 -c 'import sys, json, yaml; print(yaml.safe_dump(json.load(sys.stdin), sort_keys=False), end="")' \
       < "${EVIDENCE_DIR}/vks-cluster.json" > "${EVIDENCE_DIR}/vks-cluster.yaml"
     info "saved ${EVIDENCE_DIR}/vks-cluster.yaml"
-  else
+  elif [[ -f "${EVIDENCE_DIR}/vks-cluster.json" ]]; then
     info "saved ${EVIDENCE_DIR}/vks-cluster.json"
   fi
   kubectl --context "${SUPERVISOR_CONTEXT}" get virtualmachineclass -o wide > "${EVIDENCE_DIR}/vm-classes.txt" 2>/dev/null || true

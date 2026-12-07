@@ -14,9 +14,9 @@ help: ## Show the available targets
 
 # Stages that record a failed test exit 3: the run continues and exits non-zero at the end.
 # Any other error stops the run.
-all: ## Install, validate, and write the report (exits non-zero if a test fails)
+all: ## Install, validate, and write the report (limit tests with TESTS="ROT ISO"; exits non-zero if a test fails)
 	@rc=0; for stage in preflight platform install configure integrations validate; do \
-	  $(SCRIPTS)/$$stage.sh; status=$$?; \
+	  if [ $$stage = validate ]; then $(SCRIPTS)/validate.sh $(TESTS); else $(SCRIPTS)/$$stage.sh; fi; status=$$?; \
 	  if [ $$status -eq 3 ]; then rc=3; elif [ $$status -ne 0 ]; then exit $$status; fi; \
 	done; $(SCRIPTS)/report.sh || rc=$$?; exit $$rc
 

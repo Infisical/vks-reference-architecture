@@ -17,7 +17,7 @@ cp config.env.example config.env
 | `INFISICAL_FIPS` | `true` to use the FIPS image (Enterprise license with FIPS required). Default `false` |
 | `BUNDLED_PERSISTENCE` | Option A: `false` runs the bundled PostgreSQL and Redis without volumes (data lost on restart). Default `true` |
 | `GATEWAY_CLASS`, `GATEWAY_CONTROLLER_NAMESPACE` | Use an existing Gateway API controller in the cluster instead of installing Envoy Gateway |
-| `SUPERVISOR_CONTEXT`, `VKS_CLUSTER_NAME` | Optional. Lets `preflight.sh` save the cluster's Cluster API manifest |
+| `SUPERVISOR_CONTEXT`, `VKS_CLUSTER_NAME`, `VKS_CLUSTER_NAMESPACE` | Optional. Lets `preflight.sh` save the cluster's Cluster API manifest |
 | `MIRROR_REGISTRY` | Private registry for air-gapped clusters (see `mirror-images.sh`) |
 
 Set the license in the environment, not in the file:

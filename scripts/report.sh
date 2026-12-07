@@ -28,7 +28,7 @@ EXPECTED_IDS="SRV-02 SRV-03 SRV-05 OP-01 OP-02 INJ-00 INJ-01 INJ-02 CSI-01 PKI-0
   cat "${EVIDENCE_DIR}/node-facts.txt" 2>/dev/null
   echo '```'
   [[ -f "${EVIDENCE_DIR}/vks-packages.txt" ]] && { echo; echo "### VKS packages"; echo; echo '```'; tail -n +2 "${EVIDENCE_DIR}/vks-packages.txt"; echo '```'; }
-  if [[ -f "${EVIDENCE_DIR}/vks-cluster.yaml" ]]; then
+  if [[ -f "${EVIDENCE_DIR}/vks-cluster.yaml" && ( ! -f "${EVIDENCE_DIR}/vks-cluster.json" || "${EVIDENCE_DIR}/vks-cluster.yaml" -nt "${EVIDENCE_DIR}/vks-cluster.json" ) ]]; then
     echo; echo "### Cluster API manifest"; echo; echo '```yaml'; cat "${EVIDENCE_DIR}/vks-cluster.yaml"; echo '```'
   elif [[ -f "${EVIDENCE_DIR}/vks-cluster.json" ]]; then
     echo; echo "### Cluster API manifest"; echo; echo '```json'; cat "${EVIDENCE_DIR}/vks-cluster.json"; echo '```'

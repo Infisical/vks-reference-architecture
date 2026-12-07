@@ -191,15 +191,20 @@ if k -n "${NS_APPS_B}" rollout status deploy/checkout-web --timeout=180s >/dev/n
   fi
   # Compare values, not key names: no Secret in the namespace may contain any value
   # the agent rendered.
-  rendered="$(k -n "${NS_APPS_B}" exec "${pod}" -c app -- cat /infisical/secrets | sed -n 's/^[A-Z_]*=//p' | jq -Rsc 'split("\n") | map(select(length > 6))')"
-  leaked="$(k -n "${NS_APPS_B}" get secrets -o json | jq -r --argjson vals "${rendered}" \
-    '[.items[] | select((.data // {}) | to_entries | map(.value | @base64d) | any(. as $v | $vals | index($v))) | .metadata.name] | join(",")')"
-  if [[ "${rendered}" == "[]" ]]; then
+  # The values go through a private file, not jq's command-line arguments.
+  vals_file="$(mktemp "${STATE_DIR}/rendered.XXXXXX")"
+  k -n "${NS_APPS_B}" exec "${pod}" -c app -- cat /infisical/secrets | sed -n 's/^[A-Z_]*=//p' \
+    | jq -Rsc 'split("\n") | map(select(length > 6))' > "${vals_file}"
+  n_vals="$(jq length "${vals_file}")"
+  leaked="$(k -n "${NS_APPS_B}" get secrets -o json | jq -r --slurpfile vals "${vals_file}" \
+    '[.items[] | select((.data // {}) | to_entries | map(.value | @base64d) | any(. as $v | $vals[0] | index($v))) | .metadata.name] | join(",")')"
+  rm -f "${vals_file}"
+  if [[ "${n_vals}" == 0 ]]; then
     record INJ-02 FAIL "agent rendered no secret values to compare"
   elif [[ -n "${leaked}" ]]; then
     record INJ-02 FAIL "Kubernetes Secret(s) in ${NS_APPS_B} hold checkout secret values" "${leaked}"
   else
-    record INJ-02 PASS "no Kubernetes Secret in ${NS_APPS_B} holds any value the agent rendered" "$(jq length <<<"${rendered}") values checked"
+    record INJ-02 PASS "no Kubernetes Secret in ${NS_APPS_B} holds any value the agent rendered" "${n_vals} values checked"
   fi
 else
   record INJ-01 FAIL "checkout-web did not start"

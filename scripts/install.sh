@@ -240,21 +240,32 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
     || record SRV-04 FAIL "license key set but plan has no enterprise features"
 fi
 
-# Both profiles: HTTPS through the Gateway, verified against the internal CA.
-gw_ns="${GATEWAY_CONTROLLER_NAMESPACE:-envoy-gateway-system}"
-gw_svc="$(k -n "${gw_ns}" get svc -l gateway.envoyproxy.io/owning-gateway-name=infisical -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-if [[ -z "${gw_svc}" ]]; then
-  record SRV-05 FAIL "Gateway Service for ${NS_GATEWAY}/infisical not found in ${gw_ns}"
+# Both profiles: HTTPS through the Gateway, verified against the internal CA. The address
+# comes from the Gateway's status, which every Gateway API controller sets. Without one
+# (no load balancer), the check port-forwards to the controller's Service: Envoy
+# Gateway's is found by its label, any other is named in GATEWAY_SERVICE (namespace/name).
+info "waiting up to 2 minutes for the Gateway to get an address"
+gw_addr_cmd="kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_GATEWAY} get gateway infisical -o jsonpath='{.status.addresses[0].value}'"
+wait_until 120 sh -c "[ -n \"\$(${gw_addr_cmd})\" ]" || true
+gw_addr="$(k -n "${NS_GATEWAY}" get gateway infisical -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)"
+pf=""; target_ip=""
+if [[ -n "${gw_addr}" ]]; then
+  target_ip="${gw_addr}"; port=443; via="through the Gateway address ${gw_addr}"
 else
-  info "waiting up to 2 minutes for a load balancer address on ${gw_ns}/${gw_svc}"
-  wait_until 120 sh -c "[ -n \"\$(kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${gw_ns} get svc ${gw_svc} -o jsonpath='{.status.loadBalancer.ingress[0].ip}')\" ]" || true
-  lb_ip="$(k -n "${gw_ns}" get svc "${gw_svc}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
-  pf=""
-  if [[ -n "${lb_ip}" ]]; then target_ip="${lb_ip}"; port=443; via="through the load balancer at ${lb_ip}"
+  if [[ -n "${GATEWAY_SERVICE:-}" ]]; then
+    gw_ns="${GATEWAY_SERVICE%%/*}"; gw_svc="${GATEWAY_SERVICE##*/}"
   else
-    pf="$(port_forward "${gw_ns}" "svc/${gw_svc}" 18443:443)"; sleep 3
-    target_ip=127.0.0.1; port=18443; via="through a port-forward to the Gateway Service (the load balancer assigned no address)"
+    gw_ns="${GATEWAY_CONTROLLER_NAMESPACE:-envoy-gateway-system}"
+    gw_svc="$(k -n "${gw_ns}" get svc -l gateway.envoyproxy.io/owning-gateway-name=infisical -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
   fi
+  if [[ -n "${gw_svc}" ]] && k -n "${gw_ns}" get svc "${gw_svc}" >/dev/null 2>&1; then
+    pf="$(port_forward "${gw_ns}" "svc/${gw_svc}" 18443:443)"; sleep 3
+    target_ip=127.0.0.1; port=18443; via="through a port-forward to ${gw_ns}/${gw_svc} (the Gateway has no address)"
+  fi
+fi
+if [[ -z "${target_ip}" ]]; then
+  record SRV-05 FAIL "the Gateway has no address and its Service was not found; set GATEWAY_SERVICE=<namespace>/<name>"
+else
   tls=(--cacert "${STATE_DIR}/lab-root-ca.pem" --resolve "${INFISICAL_HOSTNAME}:${port}:${target_ip}")
   # The Gateway needs a few seconds to program a new route.
   if wait_until 90 curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}:${port}/api/status" -o "${EVIDENCE_DIR}/status-via-gateway.json" \
@@ -265,6 +276,6 @@ else
     record SRV-05 FAIL "HTTPS through the Gateway failed" "${via}"
   fi
   [[ -n "${pf}" ]] && kill "${pf}" 2>/dev/null || true
-  [[ -n "${lb_ip}" ]] && info "UI: https://${INFISICAL_HOSTNAME} (point DNS at ${lb_ip}; trust ${STATE_DIR}/lab-root-ca.pem)"
+  [[ -n "${gw_addr}" ]] && info "UI: https://${INFISICAL_HOSTNAME} (point DNS at ${gw_addr}; trust ${STATE_DIR}/lab-root-ca.pem)"
 fi
 step "Infisical ready"

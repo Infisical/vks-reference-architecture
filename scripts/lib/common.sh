@@ -25,8 +25,10 @@ NS_APPS_B="team-checkout"
 
 # Local checks (port-forwards on 127.0.0.1, the Infisical hostname pinned with --resolve)
 # must not go through a corporate HTTP proxy that the client VM may have configured.
-export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,${INFISICAL_HOSTNAME}"
+_no_proxy="${NO_PROXY:-}${NO_PROXY:+${no_proxy:+,}}${no_proxy:-}"
+export NO_PROXY="${_no_proxy:+${_no_proxy},}127.0.0.1,localhost,${INFISICAL_HOSTNAME}"
 export no_proxy="${NO_PROXY}"
+unset _no_proxy
 
 EVIDENCE_DIR="${STATE_DIR}/evidence"
 mkdir -p "${STATE_DIR}" "${EVIDENCE_DIR}"

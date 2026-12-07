@@ -524,10 +524,12 @@ if want PSA; then
   expected=("${NS_INFISICAL}=restricted" "${NS_GATEWAY}=restricted" "${NS_OPERATOR}=restricted" "${NS_APPS}=restricted"
             "${NS_APPS_B}=restricted" "infisical-pki-issuer=restricted" "infisical-injector=$(state_get INJECTOR_PSA_LEVEL)")
   [[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]] && expected+=("envoy-gateway-system=restricted")
+  # cert-manager the kit installed is held to restricted; the VKS add-on is platform-managed.
+  [[ "$(state_get INSTALLED_CERT_MANAGER)" == true ]] && expected+=("${CM_NS:-cert-manager}=restricted")
   default_profile || expected+=("${NS_DATA}=restricted" "cnpg-system=restricted")
   {
     printf 'NAMESPACE\tENFORCE\tEXPECTED\tPODS\tPODS_VIOLATING_EXPECTED\n'
-    for pair in "${expected[@]}" "kube-system=platform" "${CM_NS:-cert-manager}=platform"; do
+    for pair in "${expected[@]}" "kube-system=platform" $([[ "$(state_get INSTALLED_CERT_MANAGER)" == true ]] || echo "${CM_NS:-cert-manager}=platform"); do
       ns="${pair%%=*}"; want_level="${pair#*=}"
       k get namespace "${ns}" >/dev/null 2>&1 || continue
       level="$(k get namespace "${ns}" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
