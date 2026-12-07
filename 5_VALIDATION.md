@@ -76,4 +76,53 @@ A probe pod reads a secret twice a second with Kubernetes Auth during each test 
 
 ## Results
 
-Results from the validation environment are being re-run with this version of the kit and will be published here.
+Validated on December 6, 2026 in the Broadcom VKS validation lab with Option A (`make all`, default profile, no license).
+
+### Environment
+
+| Component | Version |
+|---|---|
+| VMware Cloud Foundation | 9.1.1 |
+| vSphere Kubernetes Service | 3.8 (cluster class `builtin-generic-v3.8.0`) |
+| Kubernetes | v1.36.4+vmware.2 |
+| Cluster | 1 control plane node, 3 workers (`best-effort-medium`), storage class `wcp-storage`, default Pod Security level `baseline` |
+| VKS packages | cert-manager 1.21.2, Gateway API 1.5.1 |
+| Gateway | Envoy Gateway 1.8.6 |
+| Infisical | `infisical-standalone` chart 1.12.6, Infisical v0.167.16 |
+| Integrations | Secrets Operator 0.11.19, Agent Injector 0.1.13, CSI provider 0.2.4 with Secrets Store CSI driver 1.6.2, PKI Issuer 1.1.0 |
+
+### Outcome
+
+| ID | Result | Detail |
+|---|---|---|
+| SRV-02 | PASS | 3 of 3 Infisical replicas ready |
+| SRV-03 | PASS | One replica on each of the 3 workers |
+| SRV-05 | PASS | UI and API over HTTPS through the Gateway, certificate verified; reached through a port-forward to the Gateway Service (see notes) |
+| OP-01, OP-02 | PASS | Operator synced the project into a Secret; the workload started with it under `restricted` |
+| INJ-00 | PASS | Injector controller ready at `baseline` (it sets no security context, so `restricted` rejects it) |
+| INJ-01, INJ-02 | PASS | Sidecar rendered the secrets to `/infisical/secrets`; no Kubernetes Secret holds any rendered value |
+| CSI-01 | PASS | CSI-mounted file matches the value in Infisical |
+| PKI-01 | PASS | cert-manager issued `payments-api-tls` from Infisical's private CA |
+| ROT-01 | PASS | Kubernetes Secret updated 28 s after the change |
+| ROT-02 | PASS | Deployment rolled; new pods had the new value 63 s after the change |
+| ROT-03 | PASS | CSI file updated in the same pod 63 s after the change |
+| ROT-04 | PASS | Agent file updated in the same pod 31 s after the change |
+| ISO-01 | PASS | Service account from another namespace refused (HTTP 401) |
+| ISO-02 | PASS | Token without the `infisical` audience refused (HTTP 401) |
+| ISO-03 | PASS | Cross-team read refused (HTTP 403) |
+| ISO-04 | PASS | Viewer write refused (HTTP 403) |
+| HA-01 | PASS | Ready Infisical pod deleted: 94 reads, 0 failed |
+| UPG-01 | PASS | Rolling upgrades v0.167.17 to v0.167.18 (275 reads, 0 failed) and v0.167.18 to v0.167.19 (278 reads, 0 failed). See notes |
+| PSA-01 | PASS | Every namespace at its documented level, no running pod violating it: `infisical`, `infisical-gateway`, `envoy-gateway-system`, `infisical-operator`, `infisical-pki-issuer`, and both tenant namespaces at `restricted`; `infisical-injector` at `baseline` |
+| SRV-01, SRV-04 | Not run | Standard image, no license |
+| ISO-05, ISO-06, HA-02 to HA-04, DR-01 | Not run | Option B tests |
+| AUD-01, AUD-02 | Not run | Require an Enterprise license |
+
+Rotation times are single samples. They depend on the Operator resync interval, the CSI driver's remount cycle, and the agent's 60-second polling interval.
+
+### Notes from the lab
+
+* The lab's Supervisor could not provision persistent volumes (provisioning through `csi.vsphere.vmware.com` failed with an internal error, with or without an explicit storage class), so PostgreSQL and Redis ran without volumes (`BUNDLED_PERSISTENCE="false"`). Use persistent volumes in any real deployment.
+* The lab's Supervisor assigned no load balancer address (`failed to ensure load balancer: conversion webhook for vmoperator.vmware.com`), so SRV-05 reached the Gateway through a port-forward to its Service. The Gateway reports `Programmed=False, AddressNotAssigned` for the same reason.
+* The lab's client VM sends HTTPS through a proxy; the scripts bypass it for local checks.
+* The first upgrade run (v0.167.16 to v0.167.17) failed 2 of 184 reads: a terminating pod received requests before it left the Service endpoints. The guide now adds a 10-second `preStop` delay (Step 3, probes patch). With it, two further upgrades on the same cluster had no failed reads.
