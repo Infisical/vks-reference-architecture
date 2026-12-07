@@ -248,9 +248,9 @@ info "waiting up to 2 minutes for the Gateway to get an address"
 gw_addr_cmd="kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_GATEWAY} get gateway infisical -o jsonpath='{.status.addresses[0].value}'"
 wait_until 120 sh -c "[ -n \"\$(${gw_addr_cmd})\" ]" || true
 gw_addr="$(k -n "${NS_GATEWAY}" get gateway infisical -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)"
-pf=""; target_ip=""
+pf=""; target=""
 if [[ -n "${gw_addr}" ]]; then
-  target_ip="${gw_addr}"; port=443; via="through the Gateway address ${gw_addr}"
+  target="${gw_addr}"; tport=443; via="through the Gateway address ${gw_addr}"
 else
   if [[ -n "${GATEWAY_SERVICE:-}" ]]; then
     gw_ns="${GATEWAY_SERVICE%%/*}"; gw_svc="${GATEWAY_SERVICE##*/}"
@@ -260,16 +260,18 @@ else
   fi
   if [[ -n "${gw_svc}" ]] && k -n "${gw_ns}" get svc "${gw_svc}" >/dev/null 2>&1; then
     pf="$(port_forward "${gw_ns}" "svc/${gw_svc}" 18443:443)"; sleep 3
-    target_ip=127.0.0.1; port=18443; via="through a port-forward to ${gw_ns}/${gw_svc} (the Gateway has no address)"
+    target=127.0.0.1; tport=18443; via="through a port-forward to ${gw_ns}/${gw_svc} (the Gateway has no address)"
   fi
 fi
-if [[ -z "${target_ip}" ]]; then
+if [[ -z "${target}" ]]; then
   record SRV-05 FAIL "the Gateway has no address and its Service was not found; set GATEWAY_SERVICE=<namespace>/<name>"
 else
-  tls=(--cacert "${STATE_DIR}/lab-root-ca.pem" --resolve "${INFISICAL_HOSTNAME}:${port}:${target_ip}")
+  # --connect-to takes an IP address or a hostname (Gateways may report either) and keeps
+  # the Infisical hostname for TLS verification and the Host header.
+  tls=(--cacert "${STATE_DIR}/lab-root-ca.pem" --connect-to "${INFISICAL_HOSTNAME}:443:${target}:${tport}")
   # The Gateway needs a few seconds to program a new route.
-  if wait_until 90 curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}:${port}/api/status" -o "${EVIDENCE_DIR}/status-via-gateway.json" \
-     && curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}:${port}/" -o "${EVIDENCE_DIR}/ui-via-gateway.html" \
+  if wait_until 90 curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}/api/status" -o "${EVIDENCE_DIR}/status-via-gateway.json" \
+     && curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}/" -o "${EVIDENCE_DIR}/ui-via-gateway.html" \
      && grep -qi '<html' "${EVIDENCE_DIR}/ui-via-gateway.html"; then
     record SRV-05 PASS "UI and API served over HTTPS through the Gateway, certificate verified against the internal CA" "${via}"
   else
