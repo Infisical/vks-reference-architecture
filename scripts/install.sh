@@ -180,22 +180,6 @@ spec:
   maxUnavailable: 1
   selector: {matchLabels: {component: infisical}}
 EOF
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata: {name: infisical, namespace: ${NS_INFISICAL}}
-spec:
-  maxUnavailable: 1
-  selector: {matchLabels: {component: infisical}}
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata: {name: infisical, namespace: ${NS_INFISICAL}}
-spec:
-  parentRefs: [{name: infisical, namespace: ${NS_GATEWAY}, sectionName: https}]
-  hostnames: ["${INFISICAL_HOSTNAME}"]
-  rules:
-    - backendRefs: [{name: infisical-infisical-standalone-infisical, port: 8080}]
-EOF
 capture infisical-pods -- k -n "${NS_INFISICAL}" get pods -o wide -l component=infisical
 
 step "Bootstrap"
