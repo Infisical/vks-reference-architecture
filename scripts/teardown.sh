@@ -9,11 +9,22 @@ echo "This deletes Infisical, its databases, and all test workloads from context
 read -r -p "Type 'delete' to continue: " answer
 [[ "${answer}" == delete ]] || die "cancelled"
 
+# Workloads first, while the CSI driver and the operators that own their finalizers
+# still run. Uninstalling the CSI driver first leaves pods that cannot unmount, and
+# their namespaces stay in Terminating.
+step "Test workloads"
+for ns in "${NS_APPS}" "${NS_APPS_B}" dr-restore untrusted; do
+  k delete namespace "${ns}" --ignore-not-found --wait=false >/dev/null && info "deleting ${ns}"
+done
+for ns in "${NS_APPS}" "${NS_APPS_B}" dr-restore untrusted; do
+  k wait --for=delete "namespace/${ns}" --timeout=300s >/dev/null 2>&1 || warn "namespace ${ns} is still terminating"
+done
+
 step "Helm releases"
 rels=("infisical-pki-issuer:infisical-pki-issuer" "infisical-csi-provider:kube-system" "csi:kube-system"
       "infisical-agent-injector:infisical-injector" "infisical-operator:${NS_OPERATOR}" "infisical:${NS_INFISICAL}")
 default_profile || rels+=("redis:${NS_DATA}" "cnpg:cnpg-system")
-[[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]] && rels+=("envoy-gateway:envoy-gateway-system")
+[[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]] && rels+=("envoy-gateway:envoy-gateway-system" "envoy-gateway-crds:envoy-gateway-system")
 [[ "$(state_get INSTALLED_CERT_MANAGER)" == true ]] && rels+=("cert-manager:cert-manager")
 for rel in "${rels[@]}"; do
   h uninstall "${rel%%:*}" -n "${rel##*:}" --wait --timeout 5m >/dev/null 2>&1 && info "uninstalled ${rel%%:*}" || true
@@ -33,11 +44,14 @@ k -n kube-system delete configmap lab-root-ca --ignore-not-found >/dev/null
 k label namespace kube-system infisical.com/client- >/dev/null 2>&1 || true
 
 step "Namespaces"
-nss=("${NS_APPS}" "${NS_APPS_B}" "${NS_INFISICAL}" "${NS_GATEWAY}" "${NS_OPERATOR}" infisical-injector infisical-pki-issuer dr-restore untrusted)
+nss=("${NS_INFISICAL}" "${NS_GATEWAY}" "${NS_OPERATOR}" infisical-injector infisical-pki-issuer)
 default_profile || nss+=("${NS_DATA}" cnpg-system)
 [[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]] && nss+=(envoy-gateway-system)
 for ns in "${nss[@]}"; do
   k delete namespace "${ns}" --ignore-not-found --wait=false >/dev/null && info "deleting ${ns}"
+done
+for ns in "${nss[@]}"; do
+  k wait --for=delete "namespace/${ns}" --timeout=300s >/dev/null 2>&1 || warn "namespace ${ns} is still terminating"
 done
 info "left in place: CustomResourceDefinitions, and cert-manager unless the kit installed it"
 

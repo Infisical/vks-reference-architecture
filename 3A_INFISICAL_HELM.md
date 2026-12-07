@@ -9,8 +9,8 @@ The chart deploys PostgreSQL and Redis as single instances. For highly available
 
 ## Versions
 * `infisical-standalone` Helm chart 1.12.6 (Infisical v0.167.16)
-* Envoy Gateway 1.10.0 (Gateway API controller)
-* cert-manager from the VKS add-on
+* Envoy Gateway 1.8.6 (Gateway API controller, built for Gateway API v1.5.1)
+* Gateway API v1.5.1 and cert-manager 1.21.2, both from VKS packages
 
 ## Requirements
 * The VKS cluster from [Step 2](2_VKS_DEPLOYMENT.md), with cert-manager
@@ -31,10 +31,15 @@ Every namespace enforces the `restricted` Pod Security level. Infisical, Postgre
 
 ### 2. Install a Gateway API controller
 
+VKS installs the Gateway API CRDs (v1.5.1 on VKS 3.8) as a standard package and manages them. Install only Envoy Gateway's own CRDs, then the controller without its copy of the Gateway API CRDs:
+
 ```bash
-helm upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version 1.10.0 \
-  --namespace envoy-gateway-system --create-namespace --wait
+kubectl create namespace envoy-gateway-system
 kubectl label namespace envoy-gateway-system pod-security.kubernetes.io/enforce=restricted
+helm upgrade --install envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm --version 1.8.6 \
+  --namespace envoy-gateway-system --set crds.gatewayAPI.enabled=false --set crds.envoyGateway.enabled=true
+helm upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version 1.8.6 \
+  --namespace envoy-gateway-system --skip-crds --wait
 kubectl apply -f - <<'YAML'
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
@@ -43,7 +48,7 @@ spec: {controllerName: gateway.envoyproxy.io/gatewayclass-controller}
 YAML
 ```
 
-The controller must run inside the workload cluster. A Gateway API controller installed as a Supervisor Service is not available to Gateways in a VKS cluster. To use another controller in the cluster, set its class in `gatewayClassName` in `manifests/infisical-gateway.yaml`.
+Envoy Gateway 1.8 is the release built against Gateway API v1.5.1; later releases expect a newer Gateway API. The controller must run inside the workload cluster. A Gateway API controller installed as a Supervisor Service is not available to Gateways in a VKS cluster. To use another controller in the cluster, set its class in `gatewayClassName` in `manifests/infisical-gateway.yaml`.
 
 ### 3. Create the root secrets
 

@@ -82,8 +82,20 @@ info "root CA saved to ${STATE_DIR}/lab-root-ca.pem"
 step "Gateway API ingress"
 if [[ -z "${GATEWAY_CLASS}" ]]; then
   ensure_namespace envoy-gateway-system restricted
-  h upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" \
-    --namespace envoy-gateway-system --wait --timeout 5m >/dev/null
+  if k get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
+    # VKS ships the Gateway API CRDs as a standard package (gateway-api 1.5.1 on VKS 3.8)
+    # and owns them. Install only Envoy Gateway's own CRDs, and keep the chart's copy of
+    # the Gateway API CRDs out.
+    gwapi="$(k get crd gateways.gateway.networking.k8s.io -o jsonpath='{.metadata.annotations.gateway\.networking\.k8s\.io/bundle-version}')"
+    info "using the cluster's Gateway API CRDs (${gwapi:-unknown version})"
+    h upgrade --install envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" \
+      --namespace envoy-gateway-system --set crds.gatewayAPI.enabled=false --set crds.envoyGateway.enabled=true >/dev/null
+    h upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" \
+      --namespace envoy-gateway-system --skip-crds --wait --timeout 5m >/dev/null
+  else
+    h upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" \
+      --namespace envoy-gateway-system --wait --timeout 5m >/dev/null
+  fi
   k apply -f - >/dev/null <<EOF
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass

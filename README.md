@@ -14,8 +14,8 @@ Validated on VMware Cloud Foundation 9.1.1 with vSphere Kubernetes Service 3.8 a
 * Infisical Agent Injector 0.1.13 (chart)
 * Infisical CSI provider 0.2.4 (chart; image v0.0.10), Secrets Store CSI driver 1.6.2
 * Infisical PKI Issuer 1.1.0 (chart; image v1.1.0)
-* Envoy Gateway 1.10.0
-* cert-manager from the VKS add-on
+* Envoy Gateway 1.8.6
+* Gateway API v1.5.1 and cert-manager 1.21.2 (VKS packages)
 
 ## References
 * [vSphere Supervisor Platform](https://techdocs.broadcom.com/us/en/vmware-cis/vcf/vcf-9-0-and-later/9-0/vsphere-supervisor-installation-and-configuration.html)
