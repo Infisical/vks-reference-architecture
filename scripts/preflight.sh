@@ -82,7 +82,8 @@ if [[ -n "${SUPERVISOR_CONTEXT}" && -n "${VKS_CLUSTER_NAME}" ]]; then
   step "Supervisor: cluster definition"
   # Cluster names are unique only within a vSphere Namespace: use VKS_CLUSTER_NAMESPACE
   # when set, and refuse to guess when the name matches more than one cluster.
-  clusters="$(kubectl --context "${SUPERVISOR_CONTEXT}" get cluster ${VKS_CLUSTER_NAMESPACE:+-n "${VKS_CLUSTER_NAMESPACE}"} ${VKS_CLUSTER_NAMESPACE:--A} -o json \
+  scope=(-A); [[ -n "${VKS_CLUSTER_NAMESPACE}" ]] && scope=(-n "${VKS_CLUSTER_NAMESPACE}")
+  clusters="$(kubectl --context "${SUPERVISOR_CONTEXT}" get cluster "${scope[@]}" -o json \
     | jq --arg n "${VKS_CLUSTER_NAME}" '[.items[] | select(.metadata.name==$n)]')"
   case "$(jq length <<<"${clusters}")" in
     1) jq '.[0] | del(.metadata.managedFields, .metadata.uid, .metadata.resourceVersion, .metadata.generation, .metadata.creationTimestamp, .status)' \
