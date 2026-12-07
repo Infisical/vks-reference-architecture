@@ -102,9 +102,14 @@ ingress:
   hostName: ${INFISICAL_HOSTNAME}
 postgresql:
   auth: {password: "${DB_PASSWORD}"}
+  primary:
+    persistence: {enabled: ${BUNDLED_PERSISTENCE}}
 redis:
   auth: {password: "${REDIS_PASSWORD}"}
+  master:
+    persistence: {enabled: ${BUNDLED_PERSISTENCE}}
 EOF
+[[ "${BUNDLED_PERSISTENCE}" == "true" ]] || warn "bundled PostgreSQL and Redis run without persistent volumes (BUNDLED_PERSISTENCE=false)"
 else
 cat > "${values}" <<EOF
 infisical:
