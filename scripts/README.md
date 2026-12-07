@@ -38,7 +38,6 @@ export INFISICAL_LICENSE_KEY=<license-key>
 | `integrations.sh` | `make integrations` | Deploys the Secrets Operator, Agent Injector, CSI provider, and PKI Issuer with example workloads |
 | `validate.sh` | `make validate` | Runs the tests described in [5_VALIDATION.md](../5_VALIDATION.md). Exits non-zero if any test fails |
 | `report.sh` | `make report` | Writes `$STATE_DIR/evidence/ra-evidence.md` for the current run |
-| `teardown.sh` | `make teardown` | Removes what the scripts installed; leaves CRDs and components that were already on the cluster. `ARGS=--purge-state` also deletes local state |
 
 ## Air-gapped clusters
 

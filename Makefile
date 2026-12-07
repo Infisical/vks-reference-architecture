@@ -7,7 +7,7 @@ SCRIPTS := scripts
 .DEFAULT_GOAL := help
 # The stages share credentials and cluster state; never run them in parallel.
 .NOTPARALLEL:
-.PHONY: help all preflight mirror-images platform install configure integrations validate report teardown kind-up kind-down lint
+.PHONY: help all preflight mirror-images platform install configure integrations validate report kind-up kind-down lint
 
 help: ## Show the available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -38,9 +38,6 @@ validate: ## Run the validation tests (limit with TESTS="ROT ISO")
 
 report: ## Write $$STATE_DIR/evidence/ra-evidence.md with the reference architecture tables
 	@$(SCRIPTS)/report.sh
-
-teardown: ## Remove what the scripts installed (ARGS=--purge-state also deletes local state)
-	@$(SCRIPTS)/teardown.sh $(ARGS)
 
 kind-up: ## Create the local kind cluster that behaves like VKS
 	@hack/kind/up.sh

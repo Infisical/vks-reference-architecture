@@ -196,7 +196,7 @@ if [[ -z "$(state_get ADMIN_TOKEN)" ]]; then
   info "bootstrapped org ${INFISICAL_ORG_NAME}; admin login ${INFISICAL_ADMIN_EMAIL}, password in ${STATE_DIR}/credentials.env"
 else
   api GET "/api/v2/organizations/$(state_get ORG_ID)/identity-memberships" >/dev/null 2>&1 \
-    || die "the saved admin token does not work against this instance (it was reinstalled or its data was lost). Run 'make teardown ARGS=--purge-state' and install again"
+    || die "the saved admin token does not work against this instance (it was reinstalled or its data was lost). Remove the old install, move ${STATE_DIR} aside, and install again"
   info "already bootstrapped"
 fi
 ORG_ID="$(state_get ORG_ID)"

@@ -247,6 +247,6 @@ bind_state_to_cluster() {
   saved="$(state_get CLUSTER_UID)"
   if [[ -z "${saved}" ]]; then state_set CLUSTER_UID "${uid}"
   elif [[ "${saved}" != "${uid}" ]]; then
-    die "${STATE_DIR} holds state for another cluster. Use a different STATE_DIR, or run 'make teardown ARGS=--purge-state' against that cluster first"
+    die "${STATE_DIR} holds state for another cluster. Use a different STATE_DIR for this cluster"
   fi
 }
