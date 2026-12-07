@@ -19,6 +19,8 @@ data:
         template-content: |
           {{- with listSecretsByProjectSlug "checkout" "prod" "/" }}{{ range . }}{{ .Key }}={{ .Value }}
           {{ end }}{{ end }}
+          {{- with listSecretsByProjectSlug "checkout" "prod" "/database" }}{{ range . }}{{ .Key }}={{ .Value }}
+          {{ end }}{{ end }}
         config:
           polling-interval: 60s
 ---

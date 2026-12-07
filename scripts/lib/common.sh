@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Shared helpers for the VKS validation scripts. Source this file; do not run it.
+# shellcheck disable=SC2034  # variables are used by the scripts that source this file
 
 set -euo pipefail
+# Command substitutions fail the script too: $(api ...) must not hide an API error.
+# Needs bash 4.4 or later (the client VM has it; macOS ships 3.2, so install a newer bash).
+shopt -s inherit_errexit 2>/dev/null || echo "WARN: bash ${BASH_VERSION} is older than 4.4; some API errors may not stop the scripts" >&2
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
@@ -51,7 +55,7 @@ require() {
 image_repo() {
   local repo="$1"
   if [[ -z "${MIRROR_REGISTRY}" ]]; then echo "${repo}"; return; fi
-  repo="${repo#docker.io/}"; repo="${repo#mirror.gcr.io/}"; repo="${repo#ghcr.io/}"; repo="${repo#quay.io/}"
+  repo="${repo#docker.io/}"; repo="${repo#mirror.gcr.io/}"; repo="${repo#ghcr.io/}"; repo="${repo#quay.io/}"; repo="${repo#registry.k8s.io/}"
   echo "${MIRROR_REGISTRY}/${repo}"
 }
 
@@ -65,6 +69,28 @@ ensure_namespace() {
     "pod-security.kubernetes.io/audit=restricted" \
     "pod-security.kubernetes.io/warn=restricted" >/dev/null
   info "namespace ${name} (PSA enforce=${level})"
+}
+
+# Applies a Secret from KEY=VALUE lines on stdin, so values never appear in process
+# arguments. Usage: printf 'A=1\nB=2\n' | secret_apply NAMESPACE NAME [TYPE]
+secret_apply() {
+  local ns="$1" name="$2" type="${3:-Opaque}"
+  jq -Rn --arg ns "${ns}" --arg name "${name}" --arg type "${type}" '
+    {apiVersion: "v1", kind: "Secret", type: $type, metadata: {name: $name, namespace: $ns},
+     stringData: ([inputs | select(length > 0) | capture("^(?<key>[^=]+)=(?<value>.*)$")] | from_entries)}' \
+    | k apply -f - >/dev/null
+}
+
+# Starts a kubectl port-forward in the background and prints its PID. kubectl runs as
+# the background process itself (not inside a function subshell), so killing the PID
+# really closes the forward. Usage: pid="$(port_forward NAMESPACE TARGET LOCAL:REMOTE)"
+port_forward() {
+  if [[ -n "${KUBE_CONTEXT}" ]]; then
+    kubectl --context "${KUBE_CONTEXT}" -n "$1" port-forward "$2" "$3" >/dev/null 2>&1 &
+  else
+    kubectl -n "$1" port-forward "$2" "$3" >/dev/null 2>&1 &
+  fi
+  echo $!
 }
 
 wait_deploy() { k -n "$1" rollout status "deployment/$2" --timeout="${3:-300s}"; }
@@ -118,13 +144,21 @@ API_LOCAL_PORT="${API_LOCAL_PORT:-18080}"
 API_URL="http://127.0.0.1:${API_LOCAL_PORT}"
 INTERNAL_URL="http://infisical-infisical-standalone-infisical.${NS_INFISICAL}.svc.cluster.local:8080"
 
-# Opens a port-forward to the Infisical service for API calls from this machine.
+# Opens a port-forward to the Infisical service for API calls from this machine. The
+# script owns the forward (tracked by PID), so a stale forward to another cluster is
+# never reused. It is closed when the script exits.
 api_connect() {
-  if curl -sf --max-time 5 "${API_URL}/api/status" >/dev/null 2>&1; then return; fi
+  local pidfile="${STATE_DIR}/port-forward.pid"
+  if [[ -f "${pidfile}" ]] && kill -0 "$(cat "${pidfile}")" 2>/dev/null \
+     && curl -sf --max-time 5 "${API_URL}/api/status" >/dev/null 2>&1; then
+    return
+  fi
   # A port-forward dies with its pod (after an upgrade or failover); replace it.
   api_disconnect
-  k -n "${NS_INFISICAL}" port-forward "svc/infisical-infisical-standalone-infisical" "${API_LOCAL_PORT}:8080" >/dev/null 2>&1 &
-  echo $! > "${STATE_DIR}/port-forward.pid"
+  if curl -s --max-time 2 "${API_URL}/api/status" >/dev/null 2>&1; then
+    die "port ${API_LOCAL_PORT} is already in use by another process; stop it or set API_LOCAL_PORT"
+  fi
+  port_forward "${NS_INFISICAL}" svc/infisical-infisical-standalone-infisical "${API_LOCAL_PORT}:8080" > "${pidfile}"
   wait_until 30 curl -sf "${API_URL}/api/status" || die "could not reach Infisical through port-forward"
 }
 api_disconnect() {
@@ -132,18 +166,32 @@ api_disconnect() {
   rm -f "${STATE_DIR}/port-forward.pid"
 }
 
+# Runs curl with a bearer token read from a private file instead of the command line.
+# Usage: curl_token TOKEN curl-args...
+curl_token() {
+  local token="$1"; shift
+  local hdr; hdr="$(mktemp "${STATE_DIR}/hdr.XXXXXX")"
+  printf 'Authorization: Bearer %s\n' "${token}" > "${hdr}"
+  local rc=0; curl -H @"${hdr}" "$@" || rc=$?
+  rm -f "${hdr}"; return "${rc}"
+}
+
 # Calls the Infisical API with the admin token. Usage: api METHOD PATH [JSON_BODY]
-# Prints the response body; exits non-zero on HTTP errors and prints the error body.
+# Prints the response body. Returns non-zero, with the error on stderr, when the request
+# fails to complete or the response is not 2xx. The body is sent on stdin, not argv.
 api() {
-  local method="$1" path="$2" body="${3:-}" token out code
+  local method="$1" path="$2" body="${3:-}" token out code rc=0
   token="${INFISICAL_TOKEN:-$(state_get ADMIN_TOKEN)}"
   api_connect
-  out="$(mktemp)"
-  code="$(curl -sS -o "${out}" -w '%{http_code}' -X "${method}" "${API_URL}${path}" \
-    -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' \
-    ${body:+--data "${body}"})"
-  if [[ "${code}" -ge 400 ]]; then
-    printf '%s    API %s %s -> HTTP %s: %s%s\n' "${c_red}" "${method}" "${path}" "${code}" "$(cat "${out}")" "${c_reset}" >&2
+  out="$(mktemp "${STATE_DIR}/api.XXXXXX")"
+  if [[ -n "${body}" ]]; then
+    code="$(printf '%s' "${body}" | curl_token "${token}" -sS -o "${out}" -w '%{http_code}' -X "${method}" "${API_URL}${path}" \
+      -H 'Content-Type: application/json' --data-binary @-)" || rc=$?
+  else
+    code="$(curl_token "${token}" -sS -o "${out}" -w '%{http_code}' -X "${method}" "${API_URL}${path}")" || rc=$?
+  fi
+  if (( rc != 0 )) || [[ ! "${code}" =~ ^2[0-9][0-9]$ ]]; then
+    printf '%s    API %s %s -> curl exit %s, HTTP %s: %s%s\n' "${c_red}" "${method}" "${path}" "${rc}" "${code:-none}" "$(cat "${out}")" "${c_reset}" >&2
     rm -f "${out}"; return 1
   fi
   cat "${out}"; rm -f "${out}"
@@ -156,7 +204,20 @@ record() {
   local color="${c_green}"; [[ "${result}" == FAIL ]] && color="${c_red}"; [[ "${result}" == SKIP ]] && color="${c_yellow}"
   printf '    %s[%s]%s %s %s\n' "${color}" "${result}" "${c_reset}" "${id}" "${desc}"
   printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${id}" "${result}" "${desc}" "${detail}" >> "${EVIDENCE_DIR}/results.tsv"
+  [[ "${result}" == FAIL ]] && TESTS_FAILED=$((TESTS_FAILED + 1))
+  return 0
 }
+# A script that recorded a FAIL exits non-zero, so make and CI see the failure.
+TESTS_FAILED=0
+on_exit() {
+  local rc=$?
+  api_disconnect
+  if (( rc == 0 && TESTS_FAILED > 0 )); then
+    printf '%s    %s test(s) failed; see %s%s\n' "${c_red}" "${TESTS_FAILED}" "${EVIDENCE_DIR}/results.tsv" "${c_reset}" >&2
+    exit 1
+  fi
+}
+trap on_exit EXIT
 
 # Records a change the kit had to make to the documented install for VKS.
 # Usage: delta ID "what changed" "why"
@@ -166,26 +227,22 @@ delta() {
 }
 default_profile() { [[ "${INSTALL_PROFILE}" != "production" ]]; }
 
-# Checks a namespace for pods that Pod Security rejected. If any, relabels it to
-# baseline, restarts its workloads, and records a delta. Usage: relax_if_rejected NS ID
-relax_if_rejected() {
-  local ns="$1" id="$2" rejected level
-  level="$(k get namespace "${ns}" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
-  [[ "${level}" == "restricted" ]] || return 0
-  rejected="$(k -n "${ns}" get events --field-selector reason=FailedCreate -o json 2>/dev/null \
-    | jq -r '[.items[] | select(.message | test("violates PodSecurity")) | .involvedObject.name] | unique | join(", ")')"
-  [[ -n "${rejected}" ]] || return 0
-  delta "${id}" "namespace ${ns} needs Pod Security baseline instead of restricted" "rejected under restricted: ${rejected}"
-  ensure_namespace "${ns}" baseline
-  k -n "${ns}" get events --field-selector reason=FailedCreate -o json | jq -r '.items[] | select(.message | test("violates PodSecurity")) | .message' \
-    | sort -u > "${EVIDENCE_DIR}/psa-rejections-${ns}.txt"
-  k -n "${ns}" rollout restart deploy,statefulset >/dev/null 2>&1 || true
-}
-
 # Runs a command, shows it, and saves the command plus its output as evidence.
 # Usage: capture NAME -- command args...
 capture() {
   local name="$1"; shift; [[ "$1" == "--" ]] && shift
   local file="${EVIDENCE_DIR}/${name}.txt"
   { echo "\$ $*"; "$@" 2>&1; } | tee "${file}" | sed 's/^/    /'
+}
+
+# The state directory belongs to one cluster. Refuse to reuse its credentials and IDs
+# against a different cluster. Usage: bind_state_to_cluster (called by preflight and install)
+bind_state_to_cluster() {
+  local uid saved
+  uid="$(k get namespace kube-system -o jsonpath='{.metadata.uid}')" || die "cannot reach the cluster (KUBE_CONTEXT=${KUBE_CONTEXT:-current})"
+  saved="$(state_get CLUSTER_UID)"
+  if [[ -z "${saved}" ]]; then state_set CLUSTER_UID "${uid}"
+  elif [[ "${saved}" != "${uid}" ]]; then
+    die "${STATE_DIR} holds state for another cluster. Use a different STATE_DIR, or run 'make teardown ARGS=--purge-state' against that cluster first"
+  fi
 }

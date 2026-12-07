@@ -8,6 +8,7 @@ images=(
   "docker.io/infisical/infisical:${INFISICAL_IMAGE_TAG:-v0.167.16}"
   "docker.io/infisical/infisical-fips:${INFISICAL_IMAGE_TAG:-v0.167.16}"
   "docker.io/infisical/infisical:${INFISICAL_UPGRADE_TAG}"
+  "docker.io/infisical/infisical-fips:${INFISICAL_UPGRADE_TAG}"
   "docker.io/infisical/kubernetes-operator:v${CHART_OPERATOR_VERSION}"
   "docker.io/infisical/infisical-agent-injector:v${CHART_INJECTOR_VERSION}"
   "docker.io/infisical/infisical-csi-provider:v0.0.10"
@@ -21,10 +22,16 @@ images=(
   "docker.io/library/python:3.13-alpine"
   "docker.io/valkey/valkey:8.1-alpine"
 )
-# Images that come from third-party charts, read from their rendered manifests.
+# Images that come from charts, read from their rendered manifests. The chart repos must
+# be added first (platform.sh, install.sh, and integrations.sh add them).
+for repo in "infisical-helm-charts https://dl.cloudsmith.io/public/infisical/helm-charts/helm/charts/" "cnpg https://cloudnative-pg.github.io/charts" \
+            "secrets-store-csi-driver https://kubernetes-sigs.github.io/secrets-store-csi-driver/charts" "jetstack https://charts.jetstack.io"; do
+  h repo add ${repo} >/dev/null 2>&1 || true
+done
 render_images() { grep -E '^\s*(- )?image:' | sed -E 's/.*image: *"?([^"]+)"?.*/\1/'; }
 while read -r img; do [[ -n "${img}" ]] && images+=("${img}"); done < <(
-  { h template cnpg cnpg/cloudnative-pg --version "${CHART_CNPG_VERSION}" 2>/dev/null
+  { h template infisical infisical-helm-charts/infisical-standalone --version "${CHART_INFISICAL_VERSION}" --set ingress.nginx.enabled=false 2>/dev/null
+    h template cnpg cnpg/cloudnative-pg --version "${CHART_CNPG_VERSION}" 2>/dev/null
     h template csi secrets-store-csi-driver/secrets-store-csi-driver --version "${CHART_CSI_DRIVER_VERSION}" 2>/dev/null
     h template cm jetstack/cert-manager --version "${CERT_MANAGER_VERSION}" 2>/dev/null
     h template eg oci://docker.io/envoyproxy/gateway-helm --version "${CHART_ENVOY_GATEWAY_VERSION}" 2>/dev/null

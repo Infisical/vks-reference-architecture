@@ -19,6 +19,8 @@ vcf context create supervisor --endpoint <supervisor-ip> -u <user> --insecure-sk
 vcf context use supervisor:<vsphere-namespace>
 ```
 
+`--insecure-skip-tls-verify` suits a lab. In production, trust the Supervisor's certificate instead.
+
 ### 2. Create the cluster
 
 Edit `manifests/vks.yaml`: set the vSphere Namespace, cluster class, Kubernetes release, and storage class to values available in your namespace.
@@ -65,4 +67,4 @@ All nodes report `Ready`, and the cert-manager controller, webhook, and cainject
 
 ### Pod Security
 
-VKS 3.8 enforces the `baseline` Pod Security level in namespaces that don't set their own level. The steps that follow label namespaces explicitly: Infisical workloads run at `restricted`, and the guide calls out the few components that need `baseline` or a system namespace.
+The cluster-wide default Pod Security level comes from the `kubernetes.security.podSecurityStandard` cluster variable. Without it, VKr 1.26 and later enforce `restricted`. The validation cluster set `enforce: baseline`, as `manifests/vks.yaml` does. The steps that follow label every namespace they create explicitly, so they work with either default: Infisical and the workloads run at `restricted`, and the guide calls out the components that need `baseline` or a system namespace.

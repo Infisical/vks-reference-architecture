@@ -1,5 +1,5 @@
 # Local stand-in for a VKS workload cluster: 1 control plane and 3 workers,
-# Pod Security Admission enforcing "baseline" by default like VKS 3.8, and
+# Pod Security Admission enforcing "baseline" by default like the validation cluster, and
 # topology zone labels so spread constraints behave as they do across ESXi hosts.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4

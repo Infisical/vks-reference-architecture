@@ -7,6 +7,7 @@
 # All workloads authenticate with Kubernetes Auth and run under the "restricted" Pod Security profile.
 source "$(dirname "$0")/lib/common.sh"
 require kubectl helm jq openssl
+bind_state_to_cluster
 api_connect
 
 PAYMENTS_ID="$(k -n "${NS_APPS}" get secret infisical-identity-payments-app -o jsonpath='{.data.identityId}' | base64 -d)"
@@ -111,14 +112,22 @@ h upgrade --install infisical-agent-injector infisical-helm-charts/infisical-age
 k -n infisical-injector rollout restart deploy >/dev/null
 k -n infisical-injector rollout status deploy --timeout=120s >/dev/null
 sleep 5
+# INJ-00 records the lowest Pod Security level the injector controller runs at.
 psa_warnings="$(k label --dry-run=server --overwrite namespace infisical-injector pod-security.kubernetes.io/enforce=restricted 2>&1 | grep -i 'violate' || true)"
 if [[ -n "${psa_warnings}" ]]; then
   echo "${psa_warnings}" > "${EVIDENCE_DIR}/injector-psa.txt"
-  record INJ-00 PASS "Agent Injector controller runs at baseline, as documented; restricted would reject it" "see injector-psa.txt"
+  state_set INJECTOR_PSA_LEVEL baseline
+  inj_level=baseline
   delta DLT-03 "namespace infisical-injector runs at Pod Security baseline" "the injector chart sets no security context, so restricted rejects it"
 else
   ensure_namespace infisical-injector restricted
-  record INJ-00 PASS "Agent Injector controller runs under restricted"
+  state_set INJECTOR_PSA_LEVEL restricted
+  inj_level=restricted
+fi
+if k -n infisical-injector rollout status deploy --timeout=120s >/dev/null; then
+  record INJ-00 PASS "Agent Injector controller is ready at Pod Security ${inj_level}" "${psa_warnings:+restricted would reject it; see injector-psa.txt}"
+else
+  record INJ-00 FAIL "Agent Injector controller is not ready at Pod Security ${inj_level}"
 fi
 info "injector webhook running"
 
@@ -180,10 +189,17 @@ if k -n "${NS_APPS_B}" rollout status deploy/checkout-web --timeout=180s >/dev/n
   else
     record INJ-01 FAIL "pod started but /infisical/secrets is missing DB_PASSWORD" "containers: ${containers}"
   fi
-  if k -n "${NS_APPS_B}" get secrets -o json | jq -e '[.items[].data // {} | has("DB_PASSWORD")] | any' >/dev/null; then
-    record INJ-02 FAIL "a Kubernetes Secret in ${NS_APPS_B} holds DB_PASSWORD"
+  # Compare values, not key names: no Secret in the namespace may contain any value
+  # the agent rendered.
+  rendered="$(k -n "${NS_APPS_B}" exec "${pod}" -c app -- cat /infisical/secrets | sed -n 's/^[A-Z_]*=//p' | jq -Rsc 'split("\n") | map(select(length > 6))')"
+  leaked="$(k -n "${NS_APPS_B}" get secrets -o json | jq -r --argjson vals "${rendered}" \
+    '[.items[] | select((.data // {}) | to_entries | map(.value | @base64d) | any(. as $v | $vals | index($v))) | .metadata.name] | join(",")')"
+  if [[ "${rendered}" == "[]" ]]; then
+    record INJ-02 FAIL "agent rendered no secret values to compare"
+  elif [[ -n "${leaked}" ]]; then
+    record INJ-02 FAIL "Kubernetes Secret(s) in ${NS_APPS_B} hold checkout secret values" "${leaked}"
   else
-    record INJ-02 PASS "no Kubernetes Secret object holds checkout secrets"
+    record INJ-02 PASS "no Kubernetes Secret in ${NS_APPS_B} holds any value the agent rendered" "$(jq length <<<"${rendered}") values checked"
   fi
 else
   record INJ-01 FAIL "checkout-web did not start"
@@ -196,6 +212,10 @@ h repo add secrets-store-csi-driver https://kubernetes-sigs.github.io/secrets-st
 h upgrade --install csi secrets-store-csi-driver/secrets-store-csi-driver --version "${CHART_CSI_DRIVER_VERSION}" \
   --namespace kube-system --set "tokenRequests[0].audience=infisical" \
   --set enableSecretRotation=true --set rotationPollInterval=30s --set syncSecret.enabled=false \
+  --set linux.image.repository="$(image_repo registry.k8s.io/csi-secrets-store/driver)" \
+  --set linux.crds.image.repository="$(image_repo registry.k8s.io/csi-secrets-store/driver-crds)" \
+  --set linux.registrarImage.repository="$(image_repo registry.k8s.io/sig-storage/csi-node-driver-registrar)" \
+  --set linux.livenessProbeImage.repository="$(image_repo registry.k8s.io/sig-storage/livenessprobe)" \
   --wait --timeout 10m >/dev/null
 h upgrade --install infisical-csi-provider infisical-helm-charts/infisical-csi-provider --version "${CHART_CSI_PROVIDER_VERSION}" \
   --namespace kube-system --set image.repository="$(image_repo docker.io/infisical/infisical-csi-provider)" \

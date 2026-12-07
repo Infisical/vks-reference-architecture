@@ -5,15 +5,22 @@ source "$(dirname "$0")/lib/common.sh"
 out="${EVIDENCE_DIR}/ra-evidence.md"
 results="${EVIDENCE_DIR}/results.tsv"
 
-latest_results() { # keeps the most recent result per test ID
+# results.tsv holds the current run only: preflight.sh starts a new one and moves the
+# previous file to evidence/previous/. Within a run, the latest result per test ID wins.
+latest_results() {
   [[ -f "${results}" ]] || return 0
   awk -F'\t' '{ last[$2]=$0 } END { for (id in last) print last[id] }' "${results}" | sort -t$'\t' -k2,2
 }
+EXPECTED_IDS="SRV-02 SRV-03 SRV-05 OP-01 OP-02 INJ-00 INJ-01 INJ-02 CSI-01 PKI-01 ROT-01 ROT-02 ROT-03 ROT-04 ISO-01 ISO-02 ISO-03 ISO-04 ISO-05 ISO-06 HA-01 HA-02 HA-03 HA-04 UPG-01 DR-01 AUD-01 AUD-02 PSA-01"
+[[ "${INFISICAL_FIPS}" == true ]] && EXPECTED_IDS="SRV-01 ${EXPECTED_IDS}"
+[[ -n "${INFISICAL_LICENSE_KEY:-}" ]] && EXPECTED_IDS="SRV-04 ${EXPECTED_IDS}"
 
 {
   echo "# Infisical on vSphere Kubernetes Service: validation evidence"
   echo
-  echo "Generated $(date -u +%Y-%m-%dT%H:%M:%SZ) from \`${EVIDENCE_DIR}\`. Install profile: **${INSTALL_PROFILE}**, FIPS image: **${INFISICAL_FIPS}**."
+  echo "Generated $(date -u +%Y-%m-%dT%H:%M:%SZ) from \`${EVIDENCE_DIR}\`. Install profile: **${INSTALL_PROFILE}**, FIPS image: **${INFISICAL_FIPS}**, bundled data store volumes: **${BUNDLED_PERSISTENCE}**."
+  echo
+  echo "Run started $(cat "${EVIDENCE_DIR}/run-started.txt" 2>/dev/null || echo unknown); cluster kube-system UID \`$(state_get CLUSTER_UID)\`; kit commit \`$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)\`."
   echo
   echo "## Cluster"
   echo
@@ -31,7 +38,7 @@ latest_results() { # keeps the most recent result per test ID
   echo
   echo "| Package | Chart version | App version | Namespace |"
   echo "|---|---|---|---|"
-  h list -A -o json 2>/dev/null | jq -r '.[] | (.chart | capture("^(?<n>.+)-(?<v>v?[0-9][^-]*)$")) as $c
+  h list -A -o json 2>/dev/null | jq -r '.[] | select(.name | test("^(infisical|infisical-operator|infisical-agent-injector|infisical-csi-provider|infisical-pki-issuer|csi|cnpg|redis|envoy-gateway|cert-manager)$")) | (.chart | capture("^(?<n>.+)-(?<v>v?[0-9][^-]*)$")) as $c
     | "| \($c.n) | \($c.v) | \(.app_version) | \(.namespace) |"' | sort -u
   img="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null)"
   [[ -n "${img}" ]] && { echo; echo "Running Infisical image: \`${img}\`"; }
@@ -64,7 +71,9 @@ latest_results() { # keeps the most recent result per test ID
   pass="$(latest_results | awk -F'\t' '$3=="PASS"' | wc -l | tr -d ' ')"
   fail="$(latest_results | awk -F'\t' '$3=="FAIL"' | wc -l | tr -d ' ')"
   skip="$(latest_results | awk -F'\t' '$3=="SKIP"' | wc -l | tr -d ' ')"
-  echo "**${pass} passed, ${fail} failed, ${skip} skipped.**"
+  missing=""
+  for id in ${EXPECTED_IDS}; do latest_results | cut -f2 | grep -qx "${id}" || missing+="${id} "; done
+  echo "**${pass} passed, ${fail} failed, ${skip} skipped.**${missing:+ Not run in this run: ${missing}}"
 } > "${out}"
 
 step "Wrote ${out}"

@@ -20,16 +20,17 @@ Create a vSphere Namespace for the VKS cluster that hosts Infisical. If your env
 
 1. **Permissions**: grant the user who will deploy the cluster the **Can edit** role.
 2. **Storage**: add the storage policy for the cluster's persistent volumes, for example a vSAN ESA RAID 5 policy. The policy becomes a Kubernetes StorageClass in the cluster.
-3. **VM Service**: add VM classes for the control plane and workers. This guide uses `best-effort-large` (4 vCPU, 16 GB).
-4. **Kubernetes releases**: confirm that a VKr for Kubernetes 1.34 or later is available.
+3. **VM Service**: add VM classes for the control plane and workers. This guide recommends `best-effort-large` (4 vCPU, 16 GB). The validation cluster used `best-effort-medium`.
+4. **Kubernetes releases**: confirm that a VKr is available. The validation used v1.36.4.
 
 ### 3. Sizing
 
 | Component | Requests | Notes |
 |---|---|---|
-| Infisical | 350m CPU, 768 Mi memory per replica | 3 replicas |
+| Infisical | 350m CPU, 768 Mi memory, 1500 Mi limit per replica | 3 replicas, one per node |
+| Envoy Gateway | Chart defaults | Controller and one proxy |
 | PostgreSQL (Option A) | Chart defaults | 1 instance, persistent volume |
 | PostgreSQL (Option B) | 3 instances | 20 Gi persistent volume each |
 | Redis | Chart defaults | 1 instance (Option A), 3 with Sentinel (Option B) |
 
-Three workers of class `best-effort-large` leave room for the integrations and test workloads.
+Three workers of class `best-effort-large` and three control plane nodes are recommended. The validation used three `best-effort-medium` workers and one control plane node.

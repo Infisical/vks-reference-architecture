@@ -2,17 +2,20 @@
 
 This repository contains the manifests, Helm values, and scripts used to deploy and validate **Infisical on vSphere Kubernetes Service (VKS)** on VMware Cloud Foundation.
 
-Infisical is a platform for secrets management, certificate management (private PKI), and machine identity. This validation covers a self-hosted Infisical deployment installed with Helm, workloads consuming secrets through the Infisical Secrets Operator, Agent Injector, and Secrets Store CSI provider, and certificates issued to workloads through cert-manager and the Infisical PKI Issuer.
+Infisical is a platform for secrets management, certificate management (private PKI), and machine identity. This validation covers a self-hosted Infisical deployment installed with Helm and served over HTTPS through Gateway API, workloads consuming secrets through the Infisical Secrets Operator, Agent Injector, and Secrets Store CSI provider, and certificates issued to workloads through cert-manager and the Infisical PKI Issuer.
 
 Reference architecture: Infisical on vSphere Kubernetes Service on VMware Cloud Foundation (link to be added when published on vmware.com/docs).
 
 ## Versions
+Validated on VMware Cloud Foundation 9.1.1 with vSphere Kubernetes Service 3.8 and Kubernetes v1.36.4. Other VKS 3.x releases should work but have not been tested.
+
 * Infisical v0.167.16 (`infisical-standalone` Helm chart 1.12.6)
-* Infisical Secrets Operator 0.11.19
-* Infisical Agent Injector 0.1.13
-* Infisical CSI provider 0.2.4, Secrets Store CSI driver 1.6.2
-* Infisical PKI Issuer 1.1.0
-* vSphere Kubernetes Service 3.5 or later
+* Infisical Secrets Operator 0.11.19 (chart)
+* Infisical Agent Injector 0.1.13 (chart)
+* Infisical CSI provider 0.2.4 (chart; image v0.0.10), Secrets Store CSI driver 1.6.2
+* Infisical PKI Issuer 1.1.0 (chart; image v1.1.0)
+* Envoy Gateway 1.10.0
+* cert-manager from the VKS add-on
 
 ## References
 * [vSphere Supervisor Platform](https://techdocs.broadcom.com/us/en/vmware-cis/vcf/vcf-9-0-and-later/9-0/vsphere-supervisor-installation-and-configuration.html)
@@ -30,7 +33,7 @@ Reference architecture: Infisical on vSphere Kubernetes Service on VMware Cloud 
 * [Step 2. VKS Deployment](2_VKS_DEPLOYMENT.md)
 * Infisical Deployment
   * [Step 3 - Option A - Infisical with Helm (bundled PostgreSQL and Redis)](3A_INFISICAL_HELM.md)
-  * [Step 3 - Option B - Infisical production layout (CloudNativePG, Redis Sentinel, Gateway API)](3B_INFISICAL_PRODUCTION.md)
+  * [Step 3 - Option B - Infisical production layout (CloudNativePG, Redis Sentinel)](3B_INFISICAL_PRODUCTION.md)
 * [Step 4. Workload Integrations](4_WORKLOAD_INTEGRATIONS.md)
 * [Step 5. Validation](5_VALIDATION.md)
 
@@ -41,7 +44,9 @@ Reference architecture: Infisical on vSphere Kubernetes Service on VMware Cloud 
 | `manifests/vks.yaml` | Example VKS cluster |
 | `manifests/cert-manager-addon.yaml` | VKS cert-manager add-on for the cluster |
 | `manifests/infisical-namespace.yaml` | Infisical namespace with its Pod Security labels |
+| `manifests/tenants.yaml` | Example tenant namespaces and workload service accounts |
 | `manifests/infisical-values.yaml` | Helm values for `infisical-standalone` |
+| `manifests/infisical-gateway.yaml` | HTTPS Gateway, certificate, route, and PodDisruptionBudget for Infisical |
 | `manifests/infisical-probes-patch.yaml` | Startup and liveness probes for the Infisical Deployment |
 | `manifests/kubernetes-auth-reviewer.yaml` | Token reviewer for Infisical Kubernetes Auth |
 | `manifests/operator-static-secret.yaml` | Secrets Operator sync and an example Deployment |
@@ -54,9 +59,11 @@ Reference architecture: Infisical on vSphere Kubernetes Service on VMware Cloud 
 The `scripts/` directory automates Steps 3 to 5 and writes the evidence tables used in the reference architecture. See [scripts/README.md](scripts/README.md).
 
 ```bash
-cp config.env.example config.env
+cp config.env.example config.env   # set KUBE_CONTEXT, STORAGE_CLASS, INFISICAL_HOSTNAME
 make all
 ```
+
+`make all` exits non-zero if any test fails. The scripts create a self-signed lab CA for the Infisical certificate; use your enterprise CA for anything beyond validation.
 
 ## Disclaimer
 

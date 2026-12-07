@@ -10,6 +10,16 @@ info "kubectl $(kubectl version --client -o json | jq -r .clientVersion.gitVersi
 
 step "Cluster access"
 k get --raw /readyz >/dev/null || die "cannot reach the cluster API. Check KUBE_CONTEXT or run ./ns1-login-vks1"
+bind_state_to_cluster
+
+# Each preflight starts a new validation run; earlier results move to evidence/previous/.
+if [[ -s "${EVIDENCE_DIR}/results.tsv" ]]; then
+  mkdir -p "${EVIDENCE_DIR}/previous"
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  for f in results.tsv deltas.tsv; do [[ -f "${EVIDENCE_DIR}/${f}" ]] && mv "${EVIDENCE_DIR}/${f}" "${EVIDENCE_DIR}/previous/${f%.tsv}-${stamp}.tsv"; done
+  info "previous results moved to ${EVIDENCE_DIR}/previous/"
+fi
+date -u +%Y-%m-%dT%H:%M:%SZ > "${EVIDENCE_DIR}/run-started.txt"
 capture cluster-version -- k version -o yaml
 capture nodes -- k get nodes -o wide -L topology.kubernetes.io/zone,node.kubernetes.io/instance-type
 k get nodes -o json | jq -r '.items[] | [.metadata.name, .status.nodeInfo.osImage, .status.nodeInfo.kernelVersion, .status.nodeInfo.containerRuntimeVersion, .status.capacity.cpu, .status.capacity.memory] | @tsv' \
@@ -24,7 +34,7 @@ info "PVCs will use StorageClass ${sc}"
 k get volumesnapshotclass >/dev/null 2>&1 && capture snapshotclasses -- k get volumesnapshotclass || warn "no VolumeSnapshotClass CRD: Postgres backups will use object storage only"
 
 step "VKS packages and add-ons"
-if k api-resources | grep -q packageinstalls; then
+if k api-resources 2>/dev/null | grep -c packageinstalls >/dev/null; then
   capture vks-packages -- k get packageinstalls -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,PACKAGE:.spec.packageRef.refName,VERSION:.status.version,STATUS:.status.friendlyDescription
 else
   info "no Carvel PackageInstall API (expected on kind)"
@@ -56,7 +66,8 @@ k delete namespace "${probe_ns}" --wait=false >/dev/null
 step "Outbound access from pods"
 probe_ns="egress-probe-$$"
 k create namespace "${probe_ns}" >/dev/null
-for url in https://dl.cloudsmith.io https://registry-1.docker.io/v2/ https://ghcr.io/v2/ https://app.infisical.com/api/status; do
+: > "${EVIDENCE_DIR}/egress.txt"
+for url in https://dl.cloudsmith.io https://registry-1.docker.io/v2/ https://ghcr.io/v2/ https://registry.k8s.io/v2/ https://mirror.gcr.io/v2/ https://app.infisical.com/api/status; do
   if k -n "${probe_ns}" run "egress-$RANDOM" --rm -i --restart=Never --quiet --image="$(image_repo curlimages/curl):8.14.1" \
        --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":100,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"c","image":"'"$(image_repo curlimages/curl)"':8.14.1","args":["-s","-o","/dev/null","-w","%{http_code}","--max-time","8","'"${url}"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' \
        2>/dev/null | grep -qE '^[1-4][0-9][0-9]'; then

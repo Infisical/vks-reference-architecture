@@ -11,7 +11,7 @@ metadata:
 spec:
   clusterNetwork:
     pods:
-      cidrBlocks: ["192.168.156.0/20"]
+      cidrBlocks: ["192.168.0.0/16"]
     services:
       cidrBlocks: ["10.96.0.0/12"]
     serviceDomain: cluster.local
@@ -19,13 +19,24 @@ spec:
     classRef:
       name: <builtin-generic-v3.x.0>
       namespace: vmware-system-vks-public
-    version: <v1.34.x+vmware.x-vkr.x>
+    version: <v1.36.x+vmware.x>   # validated: v1.36.4+vmware.2
     variables:
       - name: kubernetes
         value:
           certificateRotation:
             enabled: true
             renewalDaysBeforeExpiry: 90
+          # The cluster-wide default Pod Security level, as set on the validation cluster.
+          # Without this variable, VKr 1.26 and later enforce "restricted". The guide labels
+          # each namespace it creates explicitly, so it works with either default.
+          security:
+            podSecurityStandard:
+              deactivated: false
+              enforce: baseline
+      - name: vsphereOptions
+        value:
+          persistentVolumes:
+            defaultStorageClass: <storage-class>
       - name: vmClass
         value: best-effort-large
       - name: storageClass

@@ -9,6 +9,7 @@ The commands in this guide run from a Linux or macOS workstation with access to 
 | VCF CLI | 9.0 or later | Log in to the Supervisor and VKS clusters |
 | kubectl | Matching the VKS cluster's Kubernetes minor version (±1) | Apply manifests |
 | Helm | 3.14 or later | Install Infisical and its Kubernetes integrations |
+| bash | 4.4 or later (macOS: install it with Homebrew) | Runs the scripts |
 | jq, curl, openssl | Any recent version | Used by the scripts and the bootstrap step |
 | git | Any recent version | Clone this repository |
 

@@ -9,6 +9,7 @@
 # Every created ID is saved to the state file, so the script is safe to re-run.
 source "$(dirname "$0")/lib/common.sh"
 require kubectl jq curl
+bind_state_to_cluster
 api_connect
 ORG_ID="$(state_get ORG_ID)"; [[ -n "${ORG_ID}" ]] || die "ORG_ID missing. Run install.sh first"
 
@@ -33,18 +34,24 @@ seed_project() {
   local pid; pid="$(once "${key}" .project.id POST /api/v1/projects \
     "$(jq -cn --arg n "${team}" '{projectName:$n, slug:$n, type:"secret-manager"}')")"
   if [[ -n "$(state_get "SEEDED_${2}")" ]]; then info "project ${team} (${pid}) already seeded" >&2; echo "${pid}"; return; fi
-  api POST /api/v2/folders "$(jq -cn --arg p "${pid}" '{projectId:$p, environment:"prod", name:"database"}')" >/dev/null
+  # Each step is recorded, so a re-run after a partial failure resumes where it stopped.
+  if [[ -z "$(state_get "SEEDED_${2}_FOLDER")" ]]; then
+    api POST /api/v2/folders "$(jq -cn --arg p "${pid}" '{projectId:$p, environment:"prod", name:"database"}')" >/dev/null
+    state_set "SEEDED_${2}_FOLDER" "done"
+  fi
   local name value path
   while IFS='|' read -r path name value; do
+    [[ -n "$(state_get "SEEDED_${2}_${name}")" ]] && continue
     api POST "/api/v4/secrets/${name}" "$(jq -cn --arg p "${pid}" --arg v "${value}" --arg sp "${path}" \
       '{projectId:$p, environment:"prod", secretPath:$sp, secretValue:$v}')" >/dev/null
+    state_set "SEEDED_${2}_${name}" "done"
   done <<EOF
 /|API_KEY|${team}-api-$(rand_hex 8)
 /|FEATURE_FLAGS|{"newCheckout":true}
 /database|DB_USER|${team}_app
 /database|DB_PASSWORD|$(rand_hex 16)
 EOF
-  state_set "SEEDED_${2}" done
+  state_set "SEEDED_${2}" "done"
   info "project ${team} (${pid}): 4 secrets in prod" >&2
   echo "${pid}"
 }
@@ -102,8 +109,7 @@ make_identity() {
     state_set "MEMBERSHIP_${key}" "${role}"
   fi
   info "${name}: ${ns}/${sa} -> ${role:-no project}, audience '${audience}' (${iid})"
-  k -n "${ns}" create secret generic "infisical-identity-${sa}" --from-literal=identityId="${iid}" \
-    --dry-run=client -o yaml | k apply -f - >/dev/null
+  printf 'identityId=%s\n' "${iid}" | secret_apply "${ns}" "infisical-identity-${sa}"
 }
 make_identity PAYMENTS "payments-workloads" "${NS_APPS}" payments-app "${PAYMENTS_PROJECT}" viewer infisical
 make_identity CHECKOUT "checkout-workloads" "${NS_APPS_B}" checkout-app "${CHECKOUT_PROJECT}" viewer ""
@@ -123,7 +129,7 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
     api POST "/api/v1/cert-manager/ca/internal/${ISSUING_CA}/certificate" "$(jq -cn --arg parent "${ROOT_CA}" \
       --arg nb "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg na "$(not_after 5y)" \
       '{parentCaId:$parent, notBefore:$nb, notAfter:$na, maxPathLength:0}')" | jq -r .certificateChain > "${STATE_DIR}/infisical-pki-chain.pem"
-    state_set PKI_INT_SIGNED done
+    state_set PKI_INT_SIGNED "done"
   fi
 else
   warn "no license: issuing directly from the root CA (free plan allows one CA)"
@@ -136,14 +142,20 @@ PROFILE="$(once PKI_PROFILE .certificateProfile.id POST "/api/v1/cert-manager/ce
   '{certificatePolicyId:$pol, slug:"internal-tls", caId:$ca, issuerType:"ca", description:"30-day service certificates", defaults:{ttlDays:30}}')")"
 if [[ -z "$(state_get PKI_ACTIVE)" ]]; then
   api POST /api/v1/cert-manager/instance/active-project "$(jq -cn --arg p "${PKI_PROJECT}" '{projectId:$p}')" >/dev/null
-  state_set PKI_ACTIVE done
+  state_set PKI_ACTIVE "done"
 fi
 APP="$(once PKI_APP .application.id POST "/api/v1/cert-manager/applications?projectId=${PKI_PROJECT}" "$(jq -cn --arg pr "${PROFILE}" '{name:"payments-services", description:"Payments team services", profileIds:[$pr]}')")"
-if [[ -z "$(state_get PKI_ENROLLMENT)" ]]; then
+if [[ -z "$(state_get PKI_ENROLLMENT_API)" ]]; then
   api PUT "/api/v1/cert-manager/applications/${APP}/profiles/${PROFILE}/enrollment/api" '{"autoRenew":false}' >/dev/null
+  state_set PKI_ENROLLMENT_API "done"
+fi
+if [[ -z "$(state_get PKI_ENROLLMENT_MEMBER)" ]]; then
   api POST "/api/v1/cert-manager/access/identities/$(state_get IDENTITY_PKI)" '{"roles":[{"role":"member","isTemporary":false}]}' >/dev/null
+  state_set PKI_ENROLLMENT_MEMBER "done"
+fi
+if [[ -z "$(state_get PKI_ENROLLMENT_OPERATOR)" ]]; then
   api POST "/api/v1/cert-manager/applications/${APP}/identities/$(state_get IDENTITY_PKI)" '{"role":"operator"}' >/dev/null
-  state_set PKI_ENROLLMENT done
+  state_set PKI_ENROLLMENT_OPERATOR "done"
 fi
 info "application payments-services issues from profile internal-tls via cert-manager"
 

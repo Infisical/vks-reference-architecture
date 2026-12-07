@@ -10,6 +10,7 @@
 # Run all tests, or name groups: ./validate.sh ROT ISO
 source "$(dirname "$0")/lib/common.sh"
 require kubectl jq openssl
+bind_state_to_cluster
 api_connect
 
 GROUPS_TO_RUN="${*:-ROT ISO UPG AUD PSA DR HA}"
@@ -54,14 +55,17 @@ seconds_until_equal() { # timeout expected cmd...
 # ---- Read probe -----------------------------------------------------------
 # A pod in team-payments that logs in with Kubernetes Auth and reads a secret twice
 # a second, printing one line per request: "<unix-time> <http-code>".
+# Usage: probe_start NAME [NODE_TO_AVOID]
 probe_start() {
-  local name="$1"
+  local name="$1" avoid="${2:-}" affinity=""
+  [[ -n "${avoid}" ]] && affinity="affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubernetes.io/hostname, operator: NotIn, values: [${avoid}]}]}]}}}"
   k -n "${NS_APPS}" delete pod "${name}" --ignore-not-found --wait=true >/dev/null
   k apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
 metadata: {name: ${name}, namespace: ${NS_APPS}, labels: {app: read-probe}}
 spec:
+  ${affinity}
   serviceAccountName: payments-app
   restartPolicy: Never
   securityContext: ${POD_SC}
@@ -102,98 +106,134 @@ probe_stop() {
   local name="$1"
   k -n "${NS_APPS}" logs "${name}" > "${EVIDENCE_DIR}/${name}.log"
   k -n "${NS_APPS}" delete pod "${name}" --wait=false >/dev/null
-  awk 'NF==2 { total++; if ($2 != "200") { failed++; if (!start) start=$1; last=$1 } else if (start) { gap=last-start+1; if (gap>max) max=gap; start=0 } }
-       END { if (start) { gap=last-start+1; if (gap>max) max=gap }; printf "%d %d %d\n", total, failed+0, max+0 }' "${EVIDENCE_DIR}/${name}.log"
+  # Prints "<total> <failed> <longest-failure-seconds> <first-code> <last-code>".
+  awk 'NF==2 { total++; if (total==1) first=$2; lastcode=$2
+               if ($2 != "200") { failed++; if (!start) start=$1; failend=$1 }
+               else if (start) { gap=failend-start+1; if (gap>max) max=gap; start=0 } }
+       END { if (start) { gap=failend-start+1; if (gap>max) max=gap }
+             printf "%d %d %d %s %s\n", total, failed+0, max+0, (first==""?"none":first), (lastcode==""?"none":lastcode) }' "${EVIDENCE_DIR}/${name}.log"
 }
-# Records an HA test from probe output. Usage: ha_result ID "description" "<total> <failed> <gap>" MAX_GAP_SECONDS
+# Records an availability test from probe output.
+# Usage: ha_result ID "description" "<total> <failed> <gap> <first> <last>" MAX_GAP_SECONDS MAX_FAILED
+# PASS needs: reads succeeded before the fault and after it, the longest run of failed
+# reads within MAX_GAP_SECONDS, and at most MAX_FAILED failed reads in total.
 ha_result() {
-  local id="$1" desc="$2" total failed gap; read -r total failed gap <<<"$3"
+  local id="$1" desc="$2" total failed gap first last; read -r total failed gap first last <<<"$3"
+  local max_gap="$4" max_failed="$5"
   local detail="${total} reads, ${failed} failed, longest outage ${gap}s"
-  if (( total > 0 && gap <= $4 )); then record "${id}" PASS "${desc}" "${detail}"; else record "${id}" FAIL "${desc}" "${detail}"; fi
+  if (( total > 0 )) && [[ "${first}" == 200 && "${last}" == 200 ]] && (( gap <= max_gap && failed <= max_failed )); then
+    record "${id}" PASS "${desc}" "${detail}"
+  else
+    record "${id}" FAIL "${desc}" "${detail}; first read ${first:-none}, last read ${last:-none}"
+  fi
 }
 
 # ===========================================================================
 if want ROT; then
   step "ROT: rotation reaches workloads"
+  # Both projects change at the same moment; every delivery path is timed from that
+  # moment and polled in one loop, so no path's time includes waiting for another.
   new="rotated-$(rand_hex 8)"
-  before_rs="$(k -n "${NS_APPS}" get deploy payments-api -o jsonpath='{.status.observedGeneration}')"
+  inj_new="rotated-$(rand_hex 8)"
+  checkout_project="$(state_get PROJECT_CHECKOUT)"
+  before_gen="$(k -n "${NS_APPS}" get deploy payments-api -o jsonpath='{.metadata.generation}')"
+  csi_pod="$(newest_pod "${NS_APPS}" app=payments-worker)"
+  inj_pod="$(newest_pod "${NS_APPS_B}" app=checkout-web)"
   set_secret /database DB_PASSWORD "${new}"
-  info "DB_PASSWORD rotated in Infisical at $(date -u +%H:%M:%S)"
+  api PATCH /api/v4/secrets/DB_PASSWORD "$(jq -cn --arg p "${checkout_project}" --arg v "${inj_new}" '{projectId:$p, environment:"prod", secretPath:"/database", secretValue:$v}')" >/dev/null
+  t0=${SECONDS}
+  info "DB_PASSWORD rotated in both projects at $(date -u +%H:%M:%S)"
+  op_secs=-1; csi_secs=-1; inj_secs=-1
+  [[ -n "${csi_pod}" ]] || csi_secs=skip
+  [[ -n "${inj_pod}" ]] || inj_secs=skip
+  while (( SECONDS - t0 < 300 )); do
+    if [[ "${op_secs}" == -1 ]] && [[ "$(k -n "${NS_APPS}" get secret payments-api-env -o jsonpath='{.data.DB_PASSWORD}' | base64 -d)" == "${new}" ]]; then op_secs=$((SECONDS - t0)); fi
+    if [[ "${csi_secs}" == -1 ]] && [[ "$(k -n "${NS_APPS}" exec "${csi_pod}" -- cat /mnt/secrets/db-password 2>/dev/null)" == "${new}" ]]; then csi_secs=$((SECONDS - t0)); fi
+    if [[ "${inj_secs}" == -1 ]] && [[ "$(k -n "${NS_APPS_B}" exec "${inj_pod}" -c app -- grep '^DB_PASSWORD=' /infisical/secrets 2>/dev/null)" == "DB_PASSWORD=${inj_new}" ]]; then inj_secs=$((SECONDS - t0)); fi
+    [[ "${op_secs}" != -1 && "${csi_secs}" != -1 && "${inj_secs}" != -1 ]] && break
+    sleep 2
+  done
+  [[ "${op_secs}" != -1 ]] && record ROT-01 PASS "Operator updated the Kubernetes Secret" "${op_secs}s after the change" \
+    || record ROT-01 FAIL "Operator did not update the Secret within 300s"
+  if [[ "${csi_secs}" == skip ]]; then record ROT-03 SKIP "payments-worker not running"
+  elif [[ "${csi_secs}" != -1 ]] && [[ "$(newest_pod "${NS_APPS}" app=payments-worker)" == "${csi_pod}" ]]; then
+    record ROT-03 PASS "CSI-mounted file updated in place, same pod" "${csi_secs}s after the change"
+  else record ROT-03 FAIL "CSI file not updated in place within 300s"; fi
+  if [[ "${inj_secs}" == skip ]]; then record ROT-04 SKIP "checkout-web not running"
+  elif [[ "${inj_secs}" != -1 ]] && [[ "$(newest_pod "${NS_APPS_B}" app=checkout-web)" == "${inj_pod}" ]]; then
+    record ROT-04 PASS "agent-rendered file updated in place, same pod" "${inj_secs}s after the change"
+  else record ROT-04 FAIL "agent file not updated in place within 300s"; fi
 
-  op_secs="$(seconds_until_equal 180 "${new}" sh -c "kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_APPS} get secret payments-api-env -o jsonpath='{.data.DB_PASSWORD}' | base64 -d")"
-  (( op_secs >= 0 )) && record ROT-01 PASS "Operator updated the Kubernetes Secret" "${op_secs}s" || record ROT-01 FAIL "Operator did not update the Secret within 180s"
-  if wait_until 180 sh -c "[ \"\$(kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_APPS} get deploy payments-api -o jsonpath='{.status.observedGeneration}')\" != '${before_rs}' ]"; then
-    k -n "${NS_APPS}" rollout status deploy/payments-api --timeout=120s >/dev/null
+  if wait_until 180 sh -c "[ \"\$(kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_APPS} get deploy payments-api -o jsonpath='{.metadata.generation}')\" != '${before_gen}' ]" \
+     && k -n "${NS_APPS}" rollout status deploy/payments-api --timeout=180s >/dev/null; then
     pod="$(newest_pod "${NS_APPS}" app=payments-api)"
     [[ "$(k -n "${NS_APPS}" exec "${pod}" -- printenv DB_PASSWORD)" == "${new}" ]] \
-      && record ROT-02 PASS "auto-reload rolled payments-api; new pods have the rotated value" \
+      && record ROT-02 PASS "auto-reload rolled payments-api; new pods have the rotated value" "rollout done $((SECONDS - t0))s after the change" \
       || record ROT-02 FAIL "payments-api rolled but env is stale"
   else
     record ROT-02 FAIL "payments-api did not roll after the Secret changed"
-  fi
-
-  csi_pod="$(newest_pod "${NS_APPS}" app=payments-worker)"
-  if [[ -n "${csi_pod}" ]]; then
-    csi_secs="$(seconds_until_equal 240 "${new}" sh -c "kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_APPS} exec ${csi_pod} -- cat /mnt/secrets/db-password")"
-    (( csi_secs >= 0 )) && record ROT-03 PASS "CSI volume updated in place without a restart" "${csi_secs}s" || record ROT-03 FAIL "CSI file not updated within 240s"
-  else
-    record ROT-03 SKIP "payments-worker not running"
-  fi
-
-  # The checkout project is separate, so rotate its own DB_PASSWORD for the injector test.
-  checkout_project="$(state_get PROJECT_CHECKOUT)"
-  inj_new="rotated-$(rand_hex 8)"
-  api PATCH /api/v4/secrets/DB_PASSWORD "$(jq -cn --arg p "${checkout_project}" --arg v "${inj_new}" '{projectId:$p, environment:"prod", secretPath:"/database", secretValue:$v}')" >/dev/null
-  inj_pod="$(newest_pod "${NS_APPS_B}" app=checkout-web)"
-  if [[ -n "${inj_pod}" ]]; then
-    inj_secs="$(seconds_until_equal 240 "DB_PASSWORD=${inj_new}" sh -c "kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_APPS_B} exec ${inj_pod} -c app -- grep '^DB_PASSWORD=' /infisical/secrets")"
-    (( inj_secs >= 0 )) && record ROT-04 PASS "Agent sidecar re-rendered the file without a restart" "${inj_secs}s" || record ROT-04 FAIL "agent file not updated within 240s"
-  else
-    record ROT-04 SKIP "checkout-web not running"
   fi
 fi
 
 # ===========================================================================
 if want ISO; then
   step "ISO: tenant and network isolation"
-  login_code() { # identityId namespace serviceaccount audience
+  # Bodies go on stdin and tokens in a private header file, never on the command line.
+  login() { # identityId namespace serviceaccount audience -> writes body to $out, prints HTTP code
     local jwt; jwt="$(k -n "$2" create token "$3" ${4:+--audience "$4"} --duration=10m)"
-    curl -s -o /dev/null -w '%{http_code}' -X POST "${API_URL}/api/v1/auth/kubernetes-auth/login" \
-      -H 'Content-Type: application/json' -d "$(jq -cn --arg i "$1" --arg j "${jwt}" '{identityId:$i, jwt:$j}')"
+    jq -cn --arg i "$1" --arg j "${jwt}" '{identityId:$i, jwt:$j}' \
+      | curl -s -o "${out}" -w '%{http_code}' -X POST "${API_URL}/api/v1/auth/kubernetes-auth/login" \
+          -H 'Content-Type: application/json' --data-binary @-
   }
-  code="$(login_code "${PAYMENTS_ID}" "${NS_APPS_B}" checkout-app infisical)"
-  [[ "${code}" == 401 || "${code}" == 403 ]] && record ISO-01 PASS "checkout's service account cannot log in as the payments identity" "HTTP ${code}" \
-    || record ISO-01 FAIL "cross-tenant login returned HTTP ${code}"
-  code="$(login_code "${PAYMENTS_ID}" "${NS_APPS}" payments-app "")"
-  [[ "${code}" == 401 || "${code}" == 403 ]] && record ISO-02 PASS "payments token without the infisical audience is rejected" "HTTP ${code}" \
-    || record ISO-02 FAIL "token with the wrong audience returned HTTP ${code}"
+  out="$(mktemp "${STATE_DIR}/iso.XXXXXX")"
+  # Positive control: the payments identity logs in from its own service account.
+  code="$(login "${PAYMENTS_ID}" "${NS_APPS}" payments-app infisical)"
+  if [[ "${code}" != 200 ]]; then
+    record ISO-01 FAIL "control login for the payments identity failed (HTTP ${code}); isolation results would be meaningless"
+  else
+    code="$(login "${PAYMENTS_ID}" "${NS_APPS_B}" checkout-app infisical)"
+    [[ "${code}" == 401 || "${code}" == 403 ]] && record ISO-01 PASS "checkout's service account cannot log in as the payments identity" "HTTP ${code}; control login HTTP 200" \
+      || record ISO-01 FAIL "cross-tenant login returned HTTP ${code}"
+    code="$(login "${PAYMENTS_ID}" "${NS_APPS}" payments-app "")"
+    [[ "${code}" == 401 || "${code}" == 403 ]] && record ISO-02 PASS "payments token without the infisical audience is rejected" "HTTP ${code}; control login HTTP 200" \
+      || record ISO-02 FAIL "token with the wrong audience returned HTTP ${code}"
+  fi
 
-  jwt="$(k -n "${NS_APPS_B}" create token checkout-app --duration=10m)"
-  tok="$(curl -s -X POST "${API_URL}/api/v1/auth/kubernetes-auth/login" -H 'Content-Type: application/json' \
-    -d "$(jq -cn --arg i "${CHECKOUT_ID}" --arg j "${jwt}" '{identityId:$i, jwt:$j}')" | jq -r .accessToken)"
-  code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${tok}" \
-    "${API_URL}/api/v4/secrets/DB_PASSWORD?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/database")"
-  [[ "${code}" == 403 || "${code}" == 404 ]] && record ISO-03 PASS "checkout identity cannot read payments secrets" "HTTP ${code}" \
-    || record ISO-03 FAIL "checkout identity read payments secrets: HTTP ${code}"
-  code="$(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer ${tok}" -H 'Content-Type: application/json' \
-    -d "$(jq -cn --arg p "$(state_get PROJECT_CHECKOUT)" '{projectId:$p, environment:"prod", secretPath:"/", secretValue:"x"}')" "${API_URL}/api/v4/secrets/API_KEY")"
-  [[ "${code}" == 403 ]] && record ISO-04 PASS "viewer role cannot modify its own project's secrets" "HTTP ${code}" \
-    || record ISO-04 FAIL "viewer write returned HTTP ${code}"
+  code="$(login "${CHECKOUT_ID}" "${NS_APPS_B}" checkout-app "")"
+  tok="$(jq -r '.accessToken // empty' "${out}")"
+  if [[ "${code}" != 200 || -z "${tok}" ]]; then
+    record ISO-03 FAIL "checkout identity could not log in (HTTP ${code})"
+    record ISO-04 FAIL "checkout identity could not log in (HTTP ${code})"
+  else
+    own="$(curl_token "${tok}" -s -o /dev/null -w '%{http_code}' "${API_URL}/api/v4/secrets/API_KEY?projectId=$(state_get PROJECT_CHECKOUT)&environment=prod&secretPath=/")"
+    code="$(curl_token "${tok}" -s -o /dev/null -w '%{http_code}' "${API_URL}/api/v4/secrets/DB_PASSWORD?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/database")"
+    [[ "${own}" == 200 && ( "${code}" == 403 || "${code}" == 404 ) ]] && record ISO-03 PASS "checkout identity cannot read payments secrets" "HTTP ${code}; own project HTTP ${own}" \
+      || record ISO-03 FAIL "cross-project read returned HTTP ${code}; own project HTTP ${own}"
+    code="$(jq -cn --arg p "$(state_get PROJECT_CHECKOUT)" '{projectId:$p, environment:"prod", secretPath:"/", secretValue:"x"}' \
+      | curl_token "${tok}" -s -o /dev/null -w '%{http_code}' -X PATCH -H 'Content-Type: application/json' --data-binary @- "${API_URL}/api/v4/secrets/API_KEY")"
+    [[ "${code}" == 403 ]] && record ISO-04 PASS "viewer role cannot modify its own project's secrets" "HTTP ${code}" \
+      || record ISO-04 FAIL "viewer write returned HTTP ${code}"
+  fi
+  rm -f "${out}"
 
   if default_profile; then
-    record ISO-05 SKIP "the documented install creates no NetworkPolicies (the production profile covers this)"
-    record ISO-06 SKIP "the documented install creates no NetworkPolicies (the production profile covers this)"
+    record ISO-05 SKIP "Option A creates no NetworkPolicies (Option B covers this)"
+    record ISO-06 SKIP "Option A creates no NetworkPolicies (Option B covers this)"
   else
   ensure_namespace untrusted restricted
-  net_probe() { # namespace -> http code or 000
-    k -n "$1" run "net-probe-$RANDOM" --rm -i --restart=Never --quiet --image="${CURL_IMAGE}" \
-      --overrides="{\"spec\":{\"securityContext\":${POD_SC},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[\"-s\",\"-o\",\"/dev/null\",\"-w\",\"%{http_code}\",\"--max-time\",\"5\",\"${INTERNAL_URL}/api/status\"],\"securityContext\":${CTR_SC}}]}}" 2>/dev/null || true
+  # Prints the HTTP code (000 on timeout), or "noprobe" if the probe pod never ran.
+  net_probe() {
+    local out
+    out="$(k -n "$1" run "net-probe-$RANDOM" --rm -i --restart=Never --quiet --image="${CURL_IMAGE}" --pod-running-timeout=90s \
+      --overrides="{\"spec\":{\"securityContext\":${POD_SC},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[\"-s\",\"-o\",\"/dev/null\",\"-w\",\"probe:%{http_code}\",\"--max-time\",\"5\",\"${INTERNAL_URL}/api/status\"],\"securityContext\":${CTR_SC}}]}}" 2>/dev/null || true)"
+    [[ "${out}" == *probe:* ]] && echo "${out##*probe:}" | cut -c1-3 || echo noprobe
   }
+  control="$(net_probe "${NS_APPS}")"
+  [[ "${control}" == 200 ]] && record ISO-06 PASS "labeled tenant namespace reaches the Infisical API" || record ISO-06 FAIL "tenant namespace blocked or probe failed: ${control}"
   code="$(net_probe untrusted)"
-  [[ "${code}" != 200* ]] && record ISO-05 PASS "pods in an unlabeled namespace cannot reach the Infisical API" "got ${code:-timeout}" \
-    || record ISO-05 FAIL "unlabeled namespace reached Infisical (NetworkPolicy not enforced?)"
-  code="$(net_probe "${NS_APPS}")"
-  [[ "${code}" == 200* ]] && record ISO-06 PASS "labeled tenant namespace reaches the Infisical API" || record ISO-06 FAIL "tenant namespace blocked: ${code}"
+  if [[ "${control}" != 200 ]]; then record ISO-05 FAIL "control probe failed, so a blocked result proves nothing" "control: ${control}"
+  elif [[ "${code}" == 000 ]]; then record ISO-05 PASS "pods in an unlabeled namespace cannot reach the Infisical API" "connection timed out; control HTTP 200"
+  else record ISO-05 FAIL "unlabeled namespace probe returned ${code}"; fi
   k delete namespace untrusted --wait=false >/dev/null
   fi
 fi
@@ -203,13 +243,15 @@ if want HA; then
   wait_healthy
   step "HA-01: delete one Infisical pod"
   probe_start ha-01-probe
-  k -n "${NS_INFISICAL}" delete pod "$(k -n "${NS_INFISICAL}" get pod -l component=infisical -o jsonpath='{.items[0].metadata.name}')" --wait=false >/dev/null
+  victim="$(k -n "${NS_INFISICAL}" get pods -l component=infisical -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null and any(.status.conditions[]?; .type=="Ready" and .status=="True"))][0].metadata.name // empty')"
+  [[ -n "${victim}" ]] || die "no ready Infisical pod to delete"
+  k -n "${NS_INFISICAL}" delete pod "${victim}" --wait=false >/dev/null
   sleep 45
-  ha_result HA-01 "secret reads continue while an Infisical pod is deleted" "$(probe_stop ha-01-probe)" 2
+  ha_result HA-01 "no failed secret reads while a ready Infisical pod (${victim}) is deleted" "$(probe_stop ha-01-probe)" 0 0
 
   if default_profile; then
     for t in HA-02 HA-03 HA-04; do
-      record "${t}" SKIP "the documented install runs single-instance bundled Postgres and Redis; the docs recommend external HA stores for production (production profile)"
+      record "${t}" SKIP "Option A runs single-instance PostgreSQL and Redis (Option B covers this)"
     done
   else
   wait_healthy
@@ -220,8 +262,10 @@ if want HA; then
   wait_until 180 sh -c "[ \"\$(kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_DATA} get cluster.postgresql.cnpg.io infisical-db -o jsonpath='{.status.currentPrimary}')\" != '${old_primary}' ]" || true
   sleep 30
   new_primary="$(k -n "${NS_DATA}" get cluster.postgresql.cnpg.io infisical-db -o jsonpath='{.status.currentPrimary}')"
-  ha_result HA-02 "reads recover after Postgres failover (${old_primary} -> ${new_primary})" "$(probe_stop ha-02-probe)" 60
-  set_secret / FEATURE_FLAGS "{\"failoverTest\":\"$(date +%s)\"}" && record HA-02b PASS "writes succeed on the new Postgres primary" || record HA-02b FAIL "write failed after failover"
+  result="$(probe_stop ha-02-probe)"
+  if [[ "${new_primary}" == "${old_primary}" ]]; then record HA-02 FAIL "Postgres primary did not change after deleting ${old_primary}"
+  else ha_result HA-02 "reads recover after Postgres failover (${old_primary} -> ${new_primary})" "${result}" 60 120; fi
+  if set_secret / FEATURE_FLAGS "{\"failoverTest\":\"$(date +%s)\"}"; then record HA-02b PASS "writes succeed on the new Postgres primary"; else record HA-02b FAIL "write failed after failover"; fi
 
   wait_healthy
   step "HA-03: delete the Redis master"
@@ -241,19 +285,33 @@ if want HA; then
     k -n "${NS_DATA}" exec "${p}" -c redis -- env REDISCLI_AUTH="${redis_pw}" redis-cli info replication 2>/dev/null | grep -q '^role:master' && new_master="${p}"
   done
   info "Redis master after failover: ${new_master:-unknown}"
-  ha_result HA-03 "reads continue through Redis Sentinel failover (master ${master_pod})" "$(probe_stop ha-03-probe)" 30
-  set_secret / FEATURE_FLAGS "{\"redisFailover\":\"$(date +%s)\"}" && record HA-03b PASS "writes succeed after Redis failover" || record HA-03b FAIL "write failed after Redis failover"
+  result="$(probe_stop ha-03-probe)"
+  if [[ -z "${new_master}" ]]; then record HA-03 FAIL "no Redis master found after deleting ${master_pod}"
+  else ha_result HA-03 "reads continue through Redis Sentinel failover (master was ${master_pod}, now ${new_master})" "${result}" 30 60; fi
+  if set_secret / FEATURE_FLAGS "{\"redisFailover\":\"$(date +%s)\"}"; then record HA-03b PASS "writes succeed after Redis failover"; else record HA-03b FAIL "write failed after Redis failover"; fi
 
   wait_healthy
   step "HA-04: drain a worker node"
   primary_node="$(k -n "${NS_DATA}" get pod "$(k -n "${NS_DATA}" get cluster.postgresql.cnpg.io infisical-db -o jsonpath='{.status.currentPrimary}')" -o jsonpath='{.spec.nodeName}')"
   node="$(k -n "${NS_INFISICAL}" get pod -l component=infisical -o jsonpath='{.items[*].spec.nodeName}' | tr ' ' '\n' | grep -v -x "${primary_node}" | head -1)"
   k get pods -A -o wide --field-selector "spec.nodeName=${node}" --no-headers | awk '{print $1"/"$2}' > "${EVIDENCE_DIR}/ha-04-pods-on-node.txt"
-  probe_start ha-04-probe
-  k drain "${node}" --ignore-daemonsets --delete-emptydir-data --timeout=180s >/dev/null 2>"${EVIDENCE_DIR}/ha-04-drain.txt" || warn "drain did not finish in 180s (see ha-04-drain.txt)"
-  sleep 20
-  ha_result HA-04 "reads continue while node ${node} is drained (PodDisruptionBudgets respected)" "$(probe_stop ha-04-probe)" 5
+  [[ -n "${node}" ]] || die "no worker node to drain"
+  # The probe runs on another node, so the drain does not evict the probe itself.
+  probe_start ha-04-probe "${node}"
+  trap 'k uncordon "${node}" >/dev/null 2>&1 || true; on_exit' EXIT
+  if k drain "${node}" --ignore-daemonsets --delete-emptydir-data --timeout=300s >/dev/null 2>"${EVIDENCE_DIR}/ha-04-drain.txt"; then
+    sleep 20
+    left="$(k -n "${NS_INFISICAL}" get pods -l component=infisical -o wide --field-selector "spec.nodeName=${node}" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+    if [[ "${left}" == 0 ]]; then
+      ha_result HA-04 "reads continue while node ${node} is drained (PodDisruptionBudgets respected)" "$(probe_stop ha-04-probe)" 5 10
+    else
+      probe_stop ha-04-probe >/dev/null; record HA-04 FAIL "drain reported success but ${left} Infisical pod(s) remain on ${node}"
+    fi
+  else
+    probe_stop ha-04-probe >/dev/null; record HA-04 FAIL "drain of ${node} did not complete (see ha-04-drain.txt)"
+  fi
   k uncordon "${node}" >/dev/null
+  trap on_exit EXIT
   k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=300s >/dev/null || warn "Infisical not fully ready after uncordon"
   fi
 fi
@@ -265,27 +323,44 @@ if want UPG; then
   probe_start upg-01-probe
   h upgrade infisical infisical-helm-charts/infisical-standalone --version "${CHART_INFISICAL_VERSION}" --namespace "${NS_INFISICAL}" \
     -f "${STATE_DIR}/infisical-values.yaml" --set infisical.image.tag="${INFISICAL_UPGRADE_TAG}" >/dev/null
-  k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=600s >/dev/null || warn "upgrade rollout did not finish"
-  sleep 10
-  after="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}')"
-  ha_result UPG-01 "zero-downtime rolling upgrade ${before##*:} -> ${after##*:}" "$(probe_stop upg-01-probe)" 2
+  if ! k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=600s >/dev/null; then
+    probe_stop upg-01-probe >/dev/null
+    record UPG-01 FAIL "upgrade rollout to ${INFISICAL_UPGRADE_TAG} did not finish in 10 minutes"
+  else
+    sleep 10
+    running="$(k -n "${NS_INFISICAL}" get pods -l component=infisical -o json | jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | .spec.containers[0].image | sub(".*:"; "")] | unique | join(",")')"
+    result="$(probe_stop upg-01-probe)"
+    if [[ "${before##*:}" == "${INFISICAL_UPGRADE_TAG}" ]]; then
+      record UPG-01 FAIL "already running ${INFISICAL_UPGRADE_TAG}; nothing was upgraded. Reinstall at the chart's version to repeat the test"
+    elif [[ "${running}" != "${INFISICAL_UPGRADE_TAG}" ]]; then
+      record UPG-01 FAIL "pods run ${running}, expected only ${INFISICAL_UPGRADE_TAG}"
+    else
+      state_set UPGRADED_IMAGE_TAG "${INFISICAL_UPGRADE_TAG}"
+      ha_result UPG-01 "zero failed reads during the rolling upgrade ${before##*:} -> ${INFISICAL_UPGRADE_TAG}" "${result}" 0 0
+    fi
+  fi
 fi
 
 # ===========================================================================
 if want DR && default_profile; then
-  record DR-01 SKIP "restore drill uses CloudNativePG; run it with the production profile"
+  record DR-01 SKIP "the restore drill uses CloudNativePG (Option B)"
 elif want DR; then
   step "DR-01: back up, restore into a fresh cluster, decrypt with the escrowed key"
   primary="$(k -n "${NS_DATA}" get cluster.postgresql.cnpg.io infisical-db -o jsonpath='{.status.currentPrimary}')"
   dump="${STATE_DIR}/backup-$(date -u +%Y%m%dT%H%M%SZ).dump"
   k -n "${NS_DATA}" exec "${primary}" -c postgres -- pg_dump -Fc -d infisical > "${dump}"
   info "logical backup $(du -h "${dump}" | cut -f1) -> ${dump}"
-  expected="$(api GET "/api/v4/secrets/API_KEY?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/" | jq -r .secret.secretValue)"
 
   ensure_namespace dr-restore restricted
   source "${STATE_DIR}/escrow/infisical-root-keys.env"
   DR_PW="$(rand_hex 16)"
-  k -n dr-restore create secret generic dr-db-owner --type=kubernetes.io/basic-auth --from-literal=username=infisical --from-literal=password="${DR_PW}" --dry-run=client -o yaml | k apply -f - >/dev/null
+  printf 'username=infisical\npassword=%s\n' "${DR_PW}" | secret_apply dr-restore dr-db-owner kubernetes.io/basic-auth
+  {
+    printf 'ENCRYPTION_KEY=%s\nAUTH_SECRET=%s\nSITE_URL=http://localhost:8080\nTELEMETRY_ENABLED=false\n' "${ENCRYPTION_KEY}" "${AUTH_SECRET}"
+    printf 'DB_CONNECTION_URI=postgresql://infisical:%s@dr-db-rw.dr-restore.svc:5432/infisical\n' "${DR_PW}"
+    printf 'REDIS_URL=redis://dr-redis.dr-restore.svc:6379\n'
+    [[ -n "${INFISICAL_LICENSE_KEY:-}" ]] && printf 'LICENSE_KEY=%s\n' "${INFISICAL_LICENSE_KEY}"
+  } | secret_apply dr-restore dr-infisical-env
   k apply -f - >/dev/null <<EOF
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -314,7 +389,8 @@ spec: {selector: {app: dr-redis}, ports: [{port: 6379}]}
 EOF
   k -n dr-restore wait cluster.postgresql.cnpg.io/dr-db --for=condition=Ready --timeout=600s >/dev/null || warn "restore database not ready"
   k -n dr-restore wait pod/dr-redis --for=condition=Ready --timeout=120s >/dev/null || warn "restore Redis not ready"
-  k -n dr-restore exec -i dr-db-1 -c postgres -- pg_restore --no-owner --role=infisical -d infisical < "${dump}" 2>"${EVIDENCE_DIR}/dr-restore.txt" || true
+  restore_ok=true
+  k -n dr-restore exec -i dr-db-1 -c postgres -- pg_restore --no-owner --no-privileges --role=infisical --exit-on-error -d infisical < "${dump}" 2>"${EVIDENCE_DIR}/dr-restore.txt" || restore_ok=false
   img="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}')"
   k apply -f - >/dev/null <<EOF
 apiVersion: v1
@@ -325,24 +401,30 @@ spec:
   containers:
     - name: infisical
       image: ${img}
-      env:
-        - {name: ENCRYPTION_KEY, value: "${ENCRYPTION_KEY}"}
-        - {name: AUTH_SECRET, value: "${AUTH_SECRET}"}
-        - {name: SITE_URL, value: "http://localhost:8080"}
-        - {name: DB_CONNECTION_URI, value: "postgresql://infisical:${DR_PW}@dr-db-rw.dr-restore.svc:5432/infisical"}
-        - {name: REDIS_URL, value: "redis://dr-redis.dr-restore.svc:6379"}
-        - {name: TELEMETRY_ENABLED, value: "false"}
+      envFrom: [{secretRef: {name: dr-infisical-env}}]
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
       readinessProbe: {httpGet: {path: /api/status, port: 8080}, periodSeconds: 5}
 EOF
-  if k -n dr-restore wait pod/dr-infisical --for=condition=Ready --timeout=420s >/dev/null 2>&1; then
-    k -n dr-restore port-forward pod/dr-infisical 18090:8080 >/dev/null 2>&1 & pf=$!; sleep 4
-    restored="$(curl -s -H "Authorization: Bearer $(state_get ADMIN_TOKEN)" \
-      "http://127.0.0.1:18090/api/v4/secrets/API_KEY?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/" | jq -r '.secret.secretValue // empty')"
+  if [[ "${restore_ok}" != true ]]; then
+    record DR-01 FAIL "pg_restore reported errors (see dr-restore.txt)"
+  elif k -n dr-restore wait pod/dr-infisical --for=condition=Ready --timeout=420s >/dev/null 2>&1; then
+    pf="$(port_forward dr-restore pod/dr-infisical 18090:8080)"; sleep 4
+    # Compare every payments secret (both folders) and the identity list, not one value.
+    dr_get() { curl_token "$(state_get ADMIN_TOKEN)" -sf "http://127.0.0.1:18090$1"; }
+    live_get() { api GET "$1"; }
+    q="/api/v4/secrets?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/&recursive=true"
+    norm='[.secrets[] | {k: .secretKey, p: .secretPath, v: .secretValue}] | sort_by(.p, .k)'
+    restored="$(dr_get "${q}" | jq -c "${norm}" || echo restore-read-failed)"
+    current="$(live_get "${q}" | jq -c "${norm}")"
+    ids_restored="$(dr_get "/api/v2/organizations/$(state_get ORG_ID)/identity-memberships" | jq -c '[.identityMemberships[].identity.id] | sort' 2>/dev/null || echo none)"
+    ids_current="$(live_get "/api/v2/organizations/$(state_get ORG_ID)/identity-memberships" | jq -c '[.identityMemberships[].identity.id] | sort' 2>/dev/null || echo none)"
     kill "${pf}" 2>/dev/null || true
-    [[ -n "${restored}" && "${restored}" == "${expected}" ]] \
-      && record DR-01 PASS "restored database decrypts with the escrowed ENCRYPTION_KEY; secret values match" "backup ${dump##*/}" \
-      || record DR-01 FAIL "restored instance did not return the expected secret"
+    n="$(jq length <<<"${current}" 2>/dev/null || echo 0)"
+    if [[ "${restored}" == "${current}" && "${n}" -gt 0 && "${ids_restored}" == "${ids_current}" ]]; then
+      record DR-01 PASS "restored database decrypts with the escrowed ENCRYPTION_KEY; all ${n} payments secrets and the identity list match" "backup ${dump##*/}"
+    else
+      record DR-01 FAIL "restored instance does not match the live one" "secrets match: $([[ "${restored}" == "${current}" ]] && echo yes || echo no); identities match: $([[ "${ids_restored}" == "${ids_current}" ]] && echo yes || echo no)"
+    fi
   else
     record DR-01 FAIL "restored Infisical did not become ready"
     k -n dr-restore logs dr-infisical --tail=20 2>&1 | sed 's/^/    /'
@@ -358,25 +440,31 @@ if want AUD; then
     record AUD-01 SKIP "the current plan does not store audit logs (needs an enterprise license)"
   else
     wait_healthy
-    if default_profile; then
-      k -n "${NS_INFISICAL}" exec postgresql-0 -- env PGPASSWORD="$(state_get DB_PASSWORD)" psql -U infisical -d infisicalDB -At -F $'\t' -c \
-        "select \"eventType\", count(*) from audit_logs group by 1 order by 2 desc limit 15" > "${EVIDENCE_DIR}/audit-summary.tsv" 2>&1 || true
-      if grep -q -i 'secret' "${EVIDENCE_DIR}/audit-summary.tsv"; then
-        record AUD-01 PASS "secret reads by machine identities are recorded in the audit log" "$(wc -l < "${EVIDENCE_DIR}/audit-summary.tsv" | tr -d ' ') event types"
+    # Read one secret as the payments machine identity, then look for that exact event.
+    marker="$(date -u +%Y-%m-%dT%H:%M:%S)"
+    jwt="$(k -n "${NS_APPS}" create token payments-app --audience infisical --duration=10m)"
+    tok="$(jq -cn --arg i "${PAYMENTS_ID}" --arg j "${jwt}" '{identityId:$i, jwt:$j}' \
+      | curl -sf -X POST "${API_URL}/api/v1/auth/kubernetes-auth/login" -H 'Content-Type: application/json' --data-binary @- | jq -r .accessToken)"
+    curl_token "${tok}" -sf -o /dev/null "${API_URL}/api/v4/secrets/API_KEY?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/" \
+      || record AUD-01 FAIL "the payments identity could not read API_KEY"
+    sql="select \"eventType\", actor, \"actorMetadata\"->>'identityId', \"createdAt\" from audit_logs
+         where \"eventType\" = 'get-secret' and actor = 'identity' and \"actorMetadata\"->>'identityId' = '${PAYMENTS_ID}'
+           and \"createdAt\" >= '${marker}' order by \"createdAt\" desc limit 5"
+    audit_psql() {
+      if default_profile; then
+        k -n "${NS_INFISICAL}" exec -i postgresql-0 -- env PGPASSWORD="$(state_get DB_PASSWORD)" psql -U infisical -d infisicalDB -At -F $'\t' -f -
       else
-        record AUD-01 FAIL "no secret events in audit_logs" "$(head -3 "${EVIDENCE_DIR}/audit-summary.tsv" | tr '\n' ' ')"
+        k -n "${NS_DATA}" exec -i "$(k -n "${NS_DATA}" get cluster.postgresql.cnpg.io infisical-db -o jsonpath='{.status.currentPrimary}')" -c postgres -- psql -d infisical_audit -At -F $'\t' -f -
       fi
-    else
-    primary="$(k -n "${NS_DATA}" get cluster.postgresql.cnpg.io infisical-db -o jsonpath='{.status.currentPrimary}')"
-    k -n "${NS_DATA}" exec "${primary}" -c postgres -- psql -d infisical_audit -At -F $'\t' -c \
-      "select \"eventType\", count(*) from audit_logs group by 1 order by 2 desc limit 15" > "${EVIDENCE_DIR}/audit-summary.tsv" 2>&1 || true
-    main_rows="$(k -n "${NS_DATA}" exec "${primary}" -c postgres -- psql -d infisical -At -c 'select count(*) from audit_logs' 2>/dev/null || echo "?")"
-    if grep -q -i 'secret' "${EVIDENCE_DIR}/audit-summary.tsv"; then
-      record AUD-01 PASS "secret events land in the separate audit database" "$(wc -l < "${EVIDENCE_DIR}/audit-summary.tsv" | tr -d ' ') event types; main database audit rows: ${main_rows}"
-    else
-      record AUD-01 FAIL "no secret events in infisical_audit.audit_logs" "$(head -3 "${EVIDENCE_DIR}/audit-summary.tsv" | tr '\n' ' ')"
-    fi
-    fi
+    }
+    found=""
+    for _ in $(seq 1 20); do
+      found="$(audit_psql <<<"${sql}" 2>"${EVIDENCE_DIR}/audit-query-error.txt" || true)"
+      [[ -n "${found}" ]] && break; sleep 3
+    done
+    echo "${found}" > "${EVIDENCE_DIR}/audit-identity-read.tsv"
+    [[ -n "${found}" ]] && record AUD-01 PASS "a secret read by the payments machine identity is in the audit log, attributed to that identity" "$(head -1 <<<"${found}" | cut -f1,3)" \
+      || record AUD-01 FAIL "no get-secret event for identity ${PAYMENTS_ID} after ${marker}"
   fi
   if [[ -z "${INFISICAL_LICENSE_KEY:-}" ]]; then
     record AUD-02 SKIP "audit log streaming to a SIEM needs an enterprise license"
@@ -408,8 +496,10 @@ metadata: {name: audit-sink, namespace: ${NS_INFISICAL}}
 spec: {selector: {app: audit-sink}, ports: [{port: 8080}]}
 EOF
     k -n "${NS_INFISICAL}" wait pod/audit-sink --for=condition=Ready --timeout=120s >/dev/null || warn "audit sink not ready"
-    api POST /api/v1/audit-log-streams/custom "$(jq -cn --arg u "http://audit-sink.${NS_INFISICAL}.svc.cluster.local:8080/" '{credentials:{url:$u, headers:[{key:"X-Source",value:"infisical-vks"}]}}')" >/dev/null \
-      || record AUD-02 FAIL "could not create the audit log stream"
+    if [[ -z "$(state_get AUDIT_STREAM)" ]]; then
+      api POST /api/v1/audit-log-streams/custom "$(jq -cn --arg u "http://audit-sink.${NS_INFISICAL}.svc.cluster.local:8080/" '{credentials:{url:$u, headers:[{key:"X-Source",value:"infisical-vks"}]}}')" >/dev/null \
+        && state_set AUDIT_STREAM created || record AUD-02 FAIL "could not create the audit log stream"
+    fi
     set_secret / FEATURE_FLAGS "{\"auditStream\":\"$(date +%s)\"}"
     if wait_until 60 sh -c "kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_INFISICAL} logs audit-sink | grep -q -i secret"; then
       k -n "${NS_INFISICAL}" logs audit-sink | tail -3 > "${EVIDENCE_DIR}/audit-stream-sample.json"
@@ -423,24 +513,37 @@ fi
 # ===========================================================================
 if want PSA; then
   step "PSA: Pod Security posture"
+  # Every namespace the kit uses, with the level the guide documents for it. kube-system
+  # (CSI driver and provider) and the cert-manager add-on namespace are platform-managed
+  # and listed for the record only.
+  CM_NS="$(k get deploy -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)"
+  expected=("${NS_INFISICAL}=restricted" "${NS_GATEWAY}=restricted" "${NS_OPERATOR}=restricted" "${NS_APPS}=restricted"
+            "${NS_APPS_B}=restricted" "infisical-pki-issuer=restricted" "infisical-injector=$(state_get INJECTOR_PSA_LEVEL)")
+  [[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]] && expected+=("envoy-gateway-system=restricted")
+  default_profile || expected+=("${NS_DATA}=restricted" "cnpg-system=restricted")
   {
-    printf 'NAMESPACE\tENFORCE\tPODS\n'
-    for ns in "${NS_INFISICAL}" "${NS_DATA}" "${NS_GATEWAY}" "${NS_OPERATOR}" "${NS_APPS}" "${NS_APPS_B}" cnpg-system cert-manager envoy-gateway-system infisical-injector infisical-pki-issuer kube-system; do
+    printf 'NAMESPACE\tENFORCE\tEXPECTED\tPODS\tPODS_VIOLATING_EXPECTED\n'
+    for pair in "${expected[@]}" "kube-system=platform" "${CM_NS:-cert-manager}=platform"; do
+      ns="${pair%%=*}"; want_level="${pair#*=}"
       k get namespace "${ns}" >/dev/null 2>&1 || continue
       level="$(k get namespace "${ns}" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
-      printf '%s\t%s\t%s\n' "${ns}" "${level:-unset}" "$(k -n "${ns}" get pods --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+      pods="$(k -n "${ns}" get pods --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+      violating="-"
+      if [[ "${want_level}" != platform ]]; then
+        # A server-side dry run lists running pods that would violate the expected level.
+        violating="$(k label --dry-run=server --overwrite namespace "${ns}" "pod-security.kubernetes.io/enforce=${want_level}" 2>&1 | grep -ci 'violate' || true)"
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\n' "${ns}" "${level:-unset}" "${want_level}" "${pods}" "${violating}"
     done
   } | column -t -s $'\t' | tee "${EVIDENCE_DIR}/psa-posture.txt" | sed 's/^/    /'
-  # Each namespace must enforce the level the guide documents for it. kube-system (CSI
-  # driver and provider) and cert-manager (VKS add-on) are managed by the platform.
-  # Option A runs the infisical namespace at baseline for the bundled ingress-nginx.
-  server_level="restricted"; default_profile && server_level="baseline"
-  mismatched="$(awk -v srv="${NS_INFISICAL}" -v srvlvl="${server_level}" '
-    NR==1 || $1=="kube-system" || $1=="cert-manager" {next}
-    {want = ($1==srv) ? srvlvl : ($1=="infisical-injector" ? "baseline" : "restricted")}
-    $2!=want {print $1"="$2" (expected "want")"}' "${EVIDENCE_DIR}/psa-posture.txt" | tr '\n' ' ')"
-  [[ -z "${mismatched}" ]] && record PSA-01 PASS "every namespace enforces its documented Pod Security level" "${NS_INFISICAL}=${server_level}, infisical-injector=baseline, others restricted" \
-    || record PSA-01 FAIL "namespaces not at their documented level: ${mismatched}"
+  problems="$(awk 'NR>1 && $3!="platform" && ($2!=$3 || $5!="0") {print $1"="$2" (expected "$3", "$5" violating)"}' "${EVIDENCE_DIR}/psa-posture.txt" | tr '\n' ' ')"
+  missing=""
+  for pair in "${expected[@]}"; do grep -q "^${pair%%=*} " "${EVIDENCE_DIR}/psa-posture.txt" || missing+="${pair%%=*} "; done
+  if [[ -z "${problems}${missing}" ]]; then
+    record PSA-01 PASS "every namespace enforces its documented Pod Security level, and no running pod violates it" "$(awk 'NR>1 && $3!="platform" {printf "%s=%s ", $1, $2}' "${EVIDENCE_DIR}/psa-posture.txt")"
+  else
+    record PSA-01 FAIL "Pod Security posture differs from the guide" "${problems}${missing:+missing: ${missing}}"
+  fi
 fi
 
 step "Results: ${EVIDENCE_DIR}/results.tsv"

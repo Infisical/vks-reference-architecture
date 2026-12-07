@@ -1,43 +1,32 @@
 #!/usr/bin/env bash
-# default profile: creates the Infisical and tenant namespaces only. The documented
-# install brings its own Postgres, Redis, and ingress-nginx.
-# production profile: installs the platform Infisical runs on:
-#   - namespaces with Pod Security Admission levels
+# Installs the platform Infisical runs on.
+# Both profiles:
+#   - namespaces with Pod Security Admission levels (restricted)
 #   - cert-manager (skipped when the VKS add-on is present) and an internal CA
-#   - Gateway API ingress (Envoy Gateway, unless GATEWAY_CLASS points at an existing class)
+#   - Gateway API ingress with TLS (Envoy Gateway, unless GATEWAY_CLASS names a class
+#     whose controller runs in this cluster)
+# production profile only:
 #   - PostgreSQL: CloudNativePG operator and a 3-instance cluster with a separate audit-log database
 #   - Redis with Sentinel: 3 nodes, password auth
 #   - default-deny NetworkPolicies for the Infisical and data namespaces
 source "$(dirname "$0")/lib/common.sh"
 require kubectl helm jq openssl
+bind_state_to_cluster
 
 SC="$(storage_class_flag)"
-
-# ---------------------------------------------------------------------------
-if default_profile; then
-  step "Namespaces (default profile)"
-  # Namespaces start at the restricted Pod Security level (stricter than the VKS default,
-  # baseline); install.sh records a delta for any documented component that needs more.
-  ensure_namespace "${NS_INFISICAL}" restricted
-  for ns in "${NS_APPS}" "${NS_APPS_B}"; do
-    ensure_namespace "${ns}" restricted
-    k label namespace "${ns}" --overwrite infisical.com/client=true >/dev/null
-  done
-  info "StorageClass for the bundled Postgres and Redis: ${SC}"
-  step "Platform ready (default profile: bundled Postgres, Redis, and ingress-nginx come with the chart)"
-  exit 0
-fi
+[[ -n "${SC}" ]] || die "no StorageClass: set STORAGE_CLASS or mark a default class on the cluster"
 
 step "Namespaces and Pod Security levels"
 ensure_namespace "${NS_INFISICAL}" restricted
-ensure_namespace "${NS_DATA}" restricted
-ensure_namespace "${NS_GATEWAY}" restricted
-ensure_namespace cnpg-system restricted
 for ns in "${NS_GATEWAY}" "${NS_APPS}" "${NS_APPS_B}"; do
   ensure_namespace "${ns}" restricted
   k label namespace "${ns}" --overwrite infisical.com/client=true >/dev/null
 done
-k label namespace kube-system --overwrite infisical.com/client=true >/dev/null
+if ! default_profile; then
+  ensure_namespace "${NS_DATA}" restricted
+  ensure_namespace cnpg-system restricted
+  k label namespace kube-system --overwrite infisical.com/client=true >/dev/null
+fi
 
 # ---------------------------------------------------------------------------
 step "cert-manager"
@@ -53,6 +42,7 @@ else
     --set cainjector.image.repository="$(image_repo quay.io/jetstack/cert-manager-cainjector)" \
     --set startupapicheck.image.repository="$(image_repo quay.io/jetstack/cert-manager-startupapicheck)" \
     --wait --timeout 5m >/dev/null
+  state_set INSTALLED_CERT_MANAGER true
   info "installed cert-manager ${CERT_MANAGER_VERSION}"
 fi
 CM_NS="$(k get deploy -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.namespace}')"
@@ -101,10 +91,16 @@ metadata: {name: envoy}
 spec: {controllerName: gateway.envoyproxy.io/gatewayclass-controller}
 EOF
   GATEWAY_CLASS=envoy
+  state_set INSTALLED_ENVOY_GATEWAY true
   info "installed Envoy Gateway ${CHART_ENVOY_GATEWAY_VERSION}, GatewayClass envoy"
 else
+  # A Supervisor Service's GatewayClass is not visible inside a VKS workload cluster:
+  # the class and its controller must run in this cluster.
+  k get gatewayclass "${GATEWAY_CLASS}" -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2>/dev/null | grep -qx True \
+    || die "GatewayClass ${GATEWAY_CLASS} does not exist in this cluster or is not accepted by a controller"
   info "using existing GatewayClass ${GATEWAY_CLASS}"
 fi
+state_set GATEWAY_CLASS_IN_USE "${GATEWAY_CLASS}"
 k apply -f - >/dev/null <<EOF
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -137,6 +133,12 @@ spec:
 EOF
 k -n "${NS_GATEWAY}" wait certificate/infisical-tls --for=condition=Ready --timeout=120s >/dev/null
 info "Gateway ${NS_GATEWAY}/infisical listens on https://${INFISICAL_HOSTNAME}"
+
+if default_profile; then
+  info "StorageClass for the bundled PostgreSQL and Redis: ${SC}"
+  step "Platform ready (default profile: the chart brings PostgreSQL and Redis)"
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------
 step "PostgreSQL (CloudNativePG, ${POSTGRES_INSTANCES} instances)"
@@ -243,7 +245,7 @@ spec:
       from:
         - podSelector: {}
         - namespaceSelector: {matchLabels: {infisical.com/client: "true"}}
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: envoy-gateway-system}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${GATEWAY_CONTROLLER_NAMESPACE:-envoy-gateway-system}}}
 EOF
 info "default deny in ${NS_INFISICAL} and ${NS_DATA}; Infisical API open only to namespaces labeled infisical.com/client=true"
 

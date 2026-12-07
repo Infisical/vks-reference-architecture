@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-if kind get clusters | grep -qx vks-dryrun; then
+if grep -qx vks-dryrun <<<"$(kind get clusters 2>/dev/null)"; then
   echo "kind cluster vks-dryrun already exists"
 else
   kind create cluster --config hack/kind/kind-config.yaml --wait 120s
