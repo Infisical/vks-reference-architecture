@@ -211,8 +211,19 @@ if k -n "${NS_APPS_B}" rollout status deploy/checkout-web --timeout=180s >/dev/n
     record INJ-02 PASS "no Kubernetes Secret in ${NS_APPS_B} holds any value the agent rendered" "${n_vals} values checked"
   fi
 else
-  record INJ-01 FAIL "checkout-web did not start"
-  k -n "${NS_APPS_B}" get events --sort-by=.lastTimestamp | tail -5 | sed 's/^/    /'
+  # The agent has no setting for a CA bundle; it trusts the CAs in its image. With a
+  # certificate from a private CA (as in the validation lab), it cannot verify Infisical.
+  newest="$(k -n "${NS_APPS_B}" get pods -l app=checkout-web --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')"
+  if k -n "${NS_APPS_B}" logs "${newest}" -c infisical-agent-init 2>/dev/null | grep -q 'x509: certificate signed by unknown authority'; then
+    state_set INJECTOR_UNTRUSTED_CA true
+    for t in INJ-01 INJ-02; do
+      record "${t}" SKIP "not run here: Infisical's certificate is from a private CA, which the agent image does not trust"
+    done
+  else
+    state_set INJECTOR_UNTRUSTED_CA ""
+    record INJ-01 FAIL "checkout-web did not start"
+    k -n "${NS_APPS_B}" get events --sort-by=.lastTimestamp | tail -5 | sed 's/^/    /'
+  fi
 fi
 
 # ===========================================================================

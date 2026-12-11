@@ -18,7 +18,7 @@ cp config.env.example config.env
 | `BUNDLED_PERSISTENCE` | Option A: `false` runs the bundled PostgreSQL and Redis without volumes (data lost on restart). Default `true` |
 | `GATEWAY_CLASS`, `GATEWAY_CONTROLLER_NAMESPACE` | Use an existing Gateway API controller in the cluster instead of installing Envoy Gateway |
 | `SUPERVISOR_CONTEXT`, `VKS_CLUSTER_NAME`, `VKS_CLUSTER_NAMESPACE` | Optional. Lets `preflight.sh` save the cluster's Cluster API manifest |
-| `MIRROR_REGISTRY` | Private registry for air-gapped clusters (see `mirror-images.sh`) |
+| `MIRROR_REGISTRY` | Optional private registry that holds the images, for example Harbor |
 
 Set the license in the environment, not in the file:
 
@@ -31,7 +31,6 @@ export INFISICAL_LICENSE_KEY=<license-key>
 | Script | Make target | What it does |
 |---|---|---|
 | `preflight.sh` | `make preflight` | Records the Kubernetes release, node OS and kernel, storage classes, VKS add-ons, the default Pod Security level, and outbound access |
-| `mirror-images.sh` | `make mirror-images` | Lists every image and copies them to `MIRROR_REGISTRY` |
 | `platform.sh` | `make platform` | Both: namespaces, lab CA, Gateway API with TLS. Option B also: CloudNativePG, Redis Sentinel, NetworkPolicies |
 | `install.sh` | `make install` | Creates `infisical-secrets`, installs the chart, adds probes, the route, and a PodDisruptionBudget, bootstraps the instance |
 | `configure.sh` | `make configure` | Creates projects, machine identities with Kubernetes Auth, and the private CA through the Infisical API |
@@ -39,9 +38,6 @@ export INFISICAL_LICENSE_KEY=<license-key>
 | `validate.sh` | `make validate` | Runs the tests described in [5_VALIDATION.md](../5_VALIDATION.md). Exits non-zero if any test fails |
 | `report.sh` | `make report` | Writes `$STATE_DIR/evidence/ra-evidence.md` for the current run |
 
-## Air-gapped clusters
-
-`mirror-images.sh` lists the images the kit deploys and copies them to `MIRROR_REGISTRY`, and the scripts point Infisical, its bundled data stores, the integrations, and the CSI driver at the mirror. An air-gapped install also needs the Helm charts mirrored and Envoy Gateway's controller and proxy images overridden. That path has not been validated.
 
 ## State and evidence
 
@@ -51,13 +47,3 @@ Generated credentials, a copy of `ENCRYPTION_KEY`, and test evidence are written
 
 When `install.sh` has to change a documented step for VKS, it records the change in `evidence/deltas.tsv`, and the report lists it.
 
-## Local testing
-
-`hack/kind/` creates a local cluster that behaves like the validation cluster: `baseline` Pod Security by default, a tainted control plane, and three workers in three zones.
-
-```bash
-make kind-up
-# in config.env: KUBE_CONTEXT="kind-vks-dryrun", INFISICAL_REPLICAS="2"
-make all
-make kind-down
-```

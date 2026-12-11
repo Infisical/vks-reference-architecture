@@ -21,9 +21,23 @@ if [[ -z "${INFISICAL_LICENSE_KEY:-}" && -n "${INFISICAL_LICENSE_KEY_FILE:-}" ]]
   INFISICAL_LICENSE_KEY="$(tr -d '[:space:]' < "${INFISICAL_LICENSE_KEY_FILE}")"
 fi
 
+# The proxy in front of Infisical: its namespace (admitted by the NetworkPolicy) and the
+# in-cluster HTTPS address clients use.
+case "${INGRESS_MODE}" in
+  ingress)
+    PROXY_NAMESPACE="${INGRESS_SERVICE%%/*}"
+    : "${INFISICAL_INTERNAL_URL:=https://${INGRESS_SERVICE##*/}.${PROXY_NAMESPACE}.svc.cluster.local}" ;;
+  gateway)
+    PROXY_NAMESPACE="${GATEWAY_CONTROLLER_NAMESPACE}"
+    : "${INFISICAL_INTERNAL_URL:=https://infisical-https.envoy-gateway-system.svc.cluster.local}" ;;
+  *) echo "INGRESS_MODE must be ingress or gateway, not ${INGRESS_MODE}" >&2; exit 1 ;;
+esac
+
 NS_INFISICAL="infisical"
 NS_DATA="infisical-data"
 NS_GATEWAY="infisical-gateway"
+# Namespaces only the gateway mode uses.
+GATEWAY_NAMESPACES=(); [[ "${INGRESS_MODE}" == gateway ]] && GATEWAY_NAMESPACES=("${NS_GATEWAY}")
 NS_OPERATOR="infisical-operator"
 NS_APPS="team-payments"
 NS_APPS_B="team-checkout"
@@ -125,7 +139,8 @@ newest_pod() {
 }
 
 storage_class_flag() {
-  if [[ -n "${STORAGE_CLASS}" ]]; then echo "${STORAGE_CLASS}"; else k get storageclass -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}'; fi
+  if [[ "${STORAGE_PROVISIONER}" == local-path ]]; then echo local-path
+  elif [[ -n "${STORAGE_CLASS}" ]]; then echo "${STORAGE_CLASS}"; else k get storageclass -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}'; fi
 }
 
 # ---- Generated credentials ------------------------------------------------

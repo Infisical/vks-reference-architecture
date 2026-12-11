@@ -86,7 +86,7 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
     --set gateway.name="${GW_NAME}" --set gateway.domain="${INFISICAL_INTERNAL_URL}" \
     --set gateway.enrollment.method=token --set gateway.enrollment.token.existingSecretRef=gateway-enrollment-token \
     --set gateway.listenAddress="infisical-gateway.${GW_NS}.svc.cluster.local:8443" \
-    --set persistence.enabled=false \
+    --set persistence.enabled=true --set persistence.storageClass="$(storage_class_flag)" --set persistence.size=1Gi \
     --set 'extraEnv[0].name=SSL_CERT_FILE' --set 'extraEnv[0].value=/etc/infisical/ca/ca.crt' \
     --set 'extraVolumes[0].name=lab-root-ca' --set 'extraVolumes[0].configMap.name=lab-root-ca' \
     --set 'extraVolumeMounts[0].name=lab-root-ca' --set 'extraVolumeMounts[0].mountPath=/etc/infisical/ca' --set 'extraVolumeMounts[0].readOnly=true' \
@@ -94,7 +94,8 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
     --set securityContext.allowPrivilegeEscalation=false --set 'securityContext.capabilities.drop={ALL}' \
     --set securityContext.seccompProfile.type=RuntimeDefault \
     --wait --timeout 5m >/dev/null
-  gw_ok() { [[ "$(api GET "/api/v3/gateways/${GATEWAY_ID}" | jq -r '.heartbeat // .lastHealthCheckStatus // empty')" != "" ]]; }
+  # Direct-listen gateways report directHeartbeat; relay gateways report heartbeat.
+  gw_ok() { [[ -n "$(api GET "/api/v3/gateways/${GATEWAY_ID}" | jq -r '.directHeartbeat // .heartbeat // empty')" ]]; }
   wait_until 120 gw_ok || warn "the Infisical Gateway has not reported a heartbeat yet"
   info "Infisical Gateway ${GW_NAME} (${GATEWAY_ID}) reviews Kubernetes tokens; ALLOW_INTERNAL_IP_CONNECTIONS is off"
 else
@@ -138,6 +139,8 @@ make_identity() {
       body="$(jq -cn --arg gw "${GATEWAY_ID}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
         '{tokenReviewMode:"gateway", gatewayId:$gw, allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
           accessTokenTTL:3600, accessTokenMaxTTL:86400}')"
+      # Moving an existing identity off the API reviewer also removes its stored reviewer token.
+      [[ "${method}" == PATCH ]] && body="$(jq -c '. + {tokenReviewerJwt: null}' <<<"${body}")"
     else
       body="$(jq -cn --arg host "${K8S_HOST}" --arg ca "${K8S_CA}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
         '{kubernetesHost:$host, caCert:$ca, verifyTlsCertificate:true, tokenReviewMode:"api", tokenReviewerJwt:env.REVIEWER_JWT,

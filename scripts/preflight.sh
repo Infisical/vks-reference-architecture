@@ -73,7 +73,7 @@ for url in https://dl.cloudsmith.io https://registry-1.docker.io/v2/ https://ghc
        2>/dev/null | grep -qE '^[1-4][0-9][0-9]'; then
     info "reachable:   ${url}"; echo "reachable ${url}" >> "${EVIDENCE_DIR}/egress.txt"
   else
-    warn "unreachable: ${url} (mirror images with mirror-images.sh and set MIRROR_REGISTRY)"; echo "unreachable ${url}" >> "${EVIDENCE_DIR}/egress.txt"
+    warn "unreachable: ${url} (set MIRROR_REGISTRY to a registry that holds the images)"; echo "unreachable ${url}" >> "${EVIDENCE_DIR}/egress.txt"
   fi
 done
 k delete namespace "${probe_ns}" --wait=false >/dev/null

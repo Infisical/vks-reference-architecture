@@ -164,7 +164,9 @@ if want ROT; then
   elif [[ "${csi_secs}" != -1 ]] && [[ "$(newest_pod "${NS_APPS}" app=payments-worker)" == "${csi_pod}" ]]; then
     record ROT-03 PASS "CSI-mounted file updated in place, same pod" "${csi_secs}s after the change"
   else record ROT-03 FAIL "CSI file not updated in place within 300s"; fi
-  if [[ "${inj_secs}" == skip ]]; then record ROT-04 SKIP "checkout-web not running"
+  if [[ "$(state_get INJECTOR_UNTRUSTED_CA)" == true ]]; then
+    record ROT-04 SKIP "not run here: Infisical's certificate is from a private CA, which the agent image does not trust"
+  elif [[ "${inj_secs}" == skip ]]; then record ROT-04 SKIP "checkout-web not running"
   elif [[ "${inj_secs}" != -1 ]] && [[ "$(newest_pod "${NS_APPS_B}" app=checkout-web)" == "${inj_pod}" ]]; then
     record ROT-04 PASS "agent-rendered file updated in place, same pod" "${inj_secs}s after the change"
   else record ROT-04 FAIL "agent file not updated in place within 300s"; fi
@@ -237,19 +239,19 @@ if want ISO; then
     [[ "${out}" == *probe:* ]] && echo "${out##*probe:}" | cut -c1-3 || echo noprobe
   }
   direct="http://infisical-infisical-standalone-infisical.${NS_INFISICAL}.svc.cluster.local:8080"
-  # Control: a tenant pod reaches Infisical through the Gateway over verified HTTPS.
+  # Control: a tenant pod reaches Infisical through the ingress proxy over verified HTTPS.
   control="$(net_probe "${NS_APPS}" "${INFISICAL_INTERNAL_URL}" lab-root-ca)"
-  [[ "${control}" == 200 ]] && record ISO-06 PASS "a tenant pod reaches Infisical through the Gateway over HTTPS, certificate verified" \
-    || record ISO-06 FAIL "tenant pod could not reach Infisical through the Gateway: ${control}"
+  [[ "${control}" == 200 ]] && record ISO-06 PASS "a tenant pod reaches Infisical through the ingress proxy over HTTPS, certificate verified" \
+    || record ISO-06 FAIL "tenant pod could not reach Infisical through the ingress proxy: ${control}"
   if [[ "${control}" != 200 ]]; then
     record ISO-05 FAIL "control probe failed, so a blocked result proves nothing" "control: ${control}"
   else
     tenant_direct="$(net_probe "${NS_APPS}" "${direct}")"
     other_direct="$(net_probe untrusted "${direct}")"
     if [[ "${tenant_direct}" == 000 && "${other_direct}" == 000 ]]; then
-      record ISO-05 PASS "no pod reaches the Infisical pods directly; only the Gateway does (NetworkPolicy)" "tenant and unrelated namespaces both timed out; control HTTP 200"
+      record ISO-05 PASS "no pod reaches the Infisical pods directly; only the ingress proxy does (NetworkPolicy)" "tenant and unrelated namespaces both timed out; control HTTP 200"
     else
-      record ISO-05 FAIL "Infisical pods reachable without the Gateway" "tenant: ${tenant_direct}, unrelated namespace: ${other_direct}"
+      record ISO-05 FAIL "Infisical pods reachable without the ingress proxy" "tenant: ${tenant_direct}, unrelated namespace: ${other_direct}"
     fi
   fi
   k delete namespace untrusted --wait=false >/dev/null
@@ -548,8 +550,9 @@ if want PSA; then
   # and listed for the record only.
   PSA_VERSION="v$(k version -o json | jq -r '.serverVersion.minor' | tr -dc '0-9' | sed 's/^/1./')"
   CM_NS="$(k get deploy -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o jsonpath='{.items[0].metadata.namespace}' 2>/dev/null || true)"
-  expected=("${NS_INFISICAL}=restricted" "${NS_GATEWAY}=restricted" "${NS_OPERATOR}=restricted" "${NS_APPS}=restricted"
+  expected=("${NS_INFISICAL}=restricted" "${NS_OPERATOR}=restricted" "${NS_APPS}=restricted"
             "${NS_APPS_B}=restricted" "infisical-pki-issuer=restricted" "infisical-injector=$(state_get INJECTOR_PSA_LEVEL)")
+  [[ "${INGRESS_MODE}" == gateway ]] && expected+=("${NS_GATEWAY}=restricted")
   [[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]] && expected+=("envoy-gateway-system=restricted")
   # cert-manager the kit installed is held to restricted; the VKS add-on is platform-managed.
   [[ "$(state_get INSTALLED_CERT_MANAGER)" == true ]] && expected+=("${CM_NS:-cert-manager}=restricted")

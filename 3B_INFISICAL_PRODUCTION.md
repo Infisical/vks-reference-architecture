@@ -2,7 +2,7 @@
 
 Option B replaces the chart's bundled data stores with highly available ones and adds NetworkPolicies. The scripts in `scripts/` deploy this layout when `INSTALL_PROFILE="production"` is set in `config.env`.
 
-> **Status:** Option B has been exercised on a local kind cluster that mimics VKS (`hack/kind/`). It has not yet been run on VKS; the published results in [Step 5](5_VALIDATION.md) cover Option A.
+> **Status:** Option B has been exercised on a local Kubernetes cluster. It has not yet been run on VKS; the published results in [Step 5](5_VALIDATION.md) cover Option A.
 
 ## Architecture
 
