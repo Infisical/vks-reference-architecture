@@ -1,5 +1,7 @@
-# Adds a startup probe and a liveness probe to the Infisical Deployment. The chart ships
-# only a readiness probe, so a pod that hangs at startup is never restarted.
+# Adds a startup probe, a liveness probe, and a preStop delay to the Infisical Deployment.
+# The chart ships only a readiness probe, so a pod that hangs at startup is never
+# restarted. The preStop delay keeps a terminating pod serving until it has left the
+# Service endpoints; without it, requests fail during rolling upgrades.
 #   kubectl -n infisical patch deploy infisical-infisical-standalone-infisical --type=json --patch-file manifests/infisical-probes-patch.yaml
 - op: add
   path: /spec/template/spec/containers/0/startupProbe
@@ -15,3 +17,8 @@
     periodSeconds: 20
     failureThreshold: 6
     timeoutSeconds: 5
+- op: add
+  path: /spec/template/spec/containers/0/lifecycle
+  value:
+    preStop:
+      sleep: {seconds: 10}

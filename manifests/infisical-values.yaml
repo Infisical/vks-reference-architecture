@@ -1,16 +1,36 @@
-# Helm values for infisical-standalone 1.12.6, following the self-hosting Helm guide.
+# Helm values for infisical-standalone 1.12.6 (Option A).
+# Replace <storage-class> and generate both passwords with: openssl rand -hex 24
+# (hex only: the chart builds the database URL without escaping special characters).
 infisical:
   replicaCount: 3
   image:
     repository: infisical/infisical      # infisical/infisical-fips for FIPS mode (Enterprise)
     tag: "v0.167.16"
   kubeSecretRef: infisical-secrets
+  resources:
+    requests: {cpu: 350m, memory: 768Mi}
+    limits: {memory: 1500Mi}
+  # One replica per node. nodeTaintsPolicy Honor ignores tainted control-plane nodes;
+  # matchLabelKeys lets the surge pod of a rolling upgrade schedule.
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: DoNotSchedule
+      nodeTaintsPolicy: Honor
+      matchLabelKeys: [pod-template-hash]
+      labelSelector: {matchLabels: {component: infisical}}
+# The chart's bundled ingress-nginx (controller v1.1.0) is disabled. Infisical is
+# served over HTTPS through the Gateway in infisical-gateway.yaml.
 ingress:
-  enabled: true
-  hostName: infisical.example.com
+  enabled: false
+  nginx: {enabled: false}
 postgresql:
   auth:
     password: "<generate-a-password>"
+  primary:
+    persistence: {enabled: true, storageClass: "<storage-class>"}
 redis:
   auth:
     password: "<generate-a-password>"
+  master:
+    persistence: {enabled: true, storageClass: "<storage-class>"}

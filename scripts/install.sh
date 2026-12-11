@@ -1,27 +1,37 @@
 #!/usr/bin/env bash
-# default profile: installs Infisical the way the self-hosting Helm docs describe: the
-# infisical-secrets Secret (ENCRYPTION_KEY, AUTH_SECRET, SITE_URL), then the
-# infisical-standalone chart with its bundled Postgres, Redis, and ingress-nginx.
-# Changes VKS forces on the documented steps are recorded as VKS deltas.
-# production profile: installs Infisical in HA mode on the platform from platform.sh:
-#   - FIPS image, INFISICAL_REPLICAS pods spread across zones and nodes, PodDisruptionBudget
-#   - PostgreSQL over TLS (primary for writes, read replica pool, separate audit-log database)
-#   - Redis through Sentinel
-#   - HTTPS through the Gateway, with the lab CA
+# Installs Infisical with the infisical-standalone Helm chart and bootstraps it.
+# Both profiles: the infisical-secrets Secret, INFISICAL_REPLICAS pods spread across nodes,
+# a PodDisruptionBudget, startup and liveness probes, and HTTPS through the Gateway from
+# platform.sh with a certificate from the internal CA. The chart's bundled ingress-nginx
+# is disabled.
+# default profile: the chart's bundled PostgreSQL and Redis.
+# production profile: PostgreSQL over TLS (primary, read replicas, audit-log database)
+# and Redis through Sentinel, from platform.sh.
 # Then bootstraps the instance over the API and escrows the root encryption key.
 source "$(dirname "$0")/lib/common.sh"
 require kubectl helm jq openssl curl
+bind_state_to_cluster
 
 RELEASE=infisical
 DB_HOST_RW="infisical-db-rw.${NS_DATA}.svc.cluster.local"
 DB_HOST_RO="infisical-db-ro.${NS_DATA}.svc.cluster.local"
 
+# Check the license before generating anything, so a failed first run leaves no key
+# in the wrong format behind.
+if [[ "${INFISICAL_FIPS}" == "true" && -z "${INFISICAL_LICENSE_KEY:-}" ]]; then
+  die "the FIPS image refuses to start without a license that includes FIPS. Export INFISICAL_LICENSE_KEY or set INFISICAL_FIPS=false"
+fi
+k get gateway infisical -n "${NS_GATEWAY}" >/dev/null 2>&1 || die "Gateway ${NS_GATEWAY}/infisical not found. Run platform.sh first"
+
 step "Root secrets"
-# FIPS mode requires a 256-bit base64 key; the standard image uses a 128-bit hex key.
+# FIPS mode requires a 256-bit base64 key; the standard image uses a 128-bit hex key
+# (32 characters). The key cannot change once data is encrypted with it.
 if [[ "${INFISICAL_FIPS}" == "true" ]]; then
   ENCRYPTION_KEY="$(state_get_or_create ENCRYPTION_KEY 'rand_b64 32')"
+  [[ ${#ENCRYPTION_KEY} -eq 44 ]] || die "stored ENCRYPTION_KEY is not a FIPS (base64, 256-bit) key. It belongs to a standard-image install; use a new STATE_DIR"
 else
   ENCRYPTION_KEY="$(state_get_or_create ENCRYPTION_KEY 'rand_hex 16')"
+  [[ "${ENCRYPTION_KEY}" =~ ^[0-9a-f]{32}$ ]] || die "stored ENCRYPTION_KEY is not a standard-image (32 hex characters) key. It belongs to a FIPS install; use a new STATE_DIR"
 fi
 AUTH_SECRET="$(state_get_or_create AUTH_SECRET 'rand_b64 32')"
 if default_profile; then
@@ -38,74 +48,46 @@ printf 'ENCRYPTION_KEY=%s\nAUTH_SECRET=%s\n' "${ENCRYPTION_KEY}" "${AUTH_SECRET}
 chmod 600 "${escrow}/infisical-root-keys.env"
 info "root keys escrowed to ${escrow}/infisical-root-keys.env (without ENCRYPTION_KEY a database backup cannot be decrypted)"
 
-if default_profile; then
-  # The documented Secret: the chart wires DB_CONNECTION_URI and REDIS_URL to its bundled services.
-  # The two *_INTERNAL_IP flags only let the test suite's in-cluster audit collector work.
-  secret_args=(
-    --from-literal=ENCRYPTION_KEY="${ENCRYPTION_KEY}"
-    --from-literal=AUTH_SECRET="${AUTH_SECRET}"
-    --from-literal=SITE_URL="http://${INFISICAL_HOSTNAME}"
-    --from-literal=AUDIT_LOG_STREAM_ALLOW_INTERNAL_IP=true
-    --from-literal=ALLOW_INTERNAL_IP_CONNECTIONS=true
-  )
-else
-sentinels=""
-for i in $(seq 0 $((REDIS_REPLICAS - 1))); do
-  sentinels="${sentinels:+${sentinels},}redis-node-${i}.redis-headless.${NS_DATA}.svc.cluster.local:26379"
-done
-replicas_json="$(jq -cn --arg uri "postgresql://infisical:${DB_PASSWORD}@${DB_HOST_RO}:5432/infisical?sslmode=verify-full" --arg ca "${DB_CA_B64}" \
-  '[{DB_CONNECTION_URI:$uri, DB_ROOT_CERT:$ca}]')"
-
-secret_args=(
-  --from-literal=ENCRYPTION_KEY="${ENCRYPTION_KEY}"
-  --from-literal=AUTH_SECRET="${AUTH_SECRET}"
-  --from-literal=SITE_URL="https://${INFISICAL_HOSTNAME}"
-  --from-literal=DB_CONNECTION_URI="postgresql://infisical:${DB_PASSWORD}@${DB_HOST_RW}:5432/infisical?sslmode=verify-full"
-  --from-literal=DB_ROOT_CERT="${DB_CA_B64}"
-  --from-literal=DB_READ_REPLICAS="${replicas_json}"
-  --from-literal=AUDIT_LOGS_DB_CONNECTION_URI="postgresql://infisical:${DB_PASSWORD}@${DB_HOST_RW}:5432/infisical_audit?sslmode=verify-full"
-  --from-literal=AUDIT_LOGS_DB_ROOT_CERT="${DB_CA_B64}"
-  --from-literal=REDIS_SENTINEL_HOSTS="${sentinels}"
-  --from-literal=REDIS_SENTINEL_MASTER_NAME=mymaster
-  --from-literal=REDIS_PASSWORD="${REDIS_PASSWORD}"
-  --from-literal=REDIS_SENTINEL_PASSWORD="${REDIS_PASSWORD}"
-  --from-literal=TELEMETRY_ENABLED=false
-  --from-literal=AUDIT_LOG_STREAM_ALLOW_INTERNAL_IP=true
-  --from-literal=ALLOW_INTERNAL_IP_CONNECTIONS=true
-)
-fi
-if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
-  secret_args+=(--from-literal=LICENSE_KEY="${INFISICAL_LICENSE_KEY}")
-  info "enterprise license key loaded from INFISICAL_LICENSE_KEY"
-else
-  [[ "${INFISICAL_FIPS}" == "true" ]] && die "the FIPS image refuses to start without a license that includes FIPS. Export INFISICAL_LICENSE_KEY or set INFISICAL_FIPS=false"
-  warn "INFISICAL_LICENSE_KEY not set: enterprise-only tests will be skipped"
-fi
-k -n "${NS_INFISICAL}" create secret generic infisical-secrets "${secret_args[@]}" --dry-run=client -o yaml | k apply -f - >/dev/null
+# ALLOW_INTERNAL_IP_CONNECTIONS: Kubernetes Auth calls the TokenReview API at
+# kubernetes.default.svc, a private address that Infisical blocks by default.
+secret_env() {
+  printf 'ENCRYPTION_KEY=%s\nAUTH_SECRET=%s\nSITE_URL=https://%s\nALLOW_INTERNAL_IP_CONNECTIONS=true\n' \
+    "${ENCRYPTION_KEY}" "${AUTH_SECRET}" "${INFISICAL_HOSTNAME}"
+  if ! default_profile; then
+    local sentinels="" i
+    for i in $(seq 0 $((REDIS_REPLICAS - 1))); do
+      sentinels="${sentinels:+${sentinels},}redis-node-${i}.redis-headless.${NS_DATA}.svc.cluster.local:26379"
+    done
+    printf 'DB_CONNECTION_URI=postgresql://infisical:%s@%s:5432/infisical?sslmode=verify-full\n' "${DB_PASSWORD}" "${DB_HOST_RW}"
+    printf 'DB_ROOT_CERT=%s\n' "${DB_CA_B64}"
+    printf 'DB_READ_REPLICAS=%s\n' "$(jq -cn --arg uri "postgresql://infisical:${DB_PASSWORD}@${DB_HOST_RO}:5432/infisical?sslmode=verify-full" --arg ca "${DB_CA_B64}" '[{DB_CONNECTION_URI:$uri, DB_ROOT_CERT:$ca}]')"
+    printf 'AUDIT_LOGS_DB_CONNECTION_URI=postgresql://infisical:%s@%s:5432/infisical_audit?sslmode=verify-full\n' "${DB_PASSWORD}" "${DB_HOST_RW}"
+    printf 'AUDIT_LOGS_DB_ROOT_CERT=%s\n' "${DB_CA_B64}"
+    printf 'REDIS_SENTINEL_HOSTS=%s\nREDIS_SENTINEL_MASTER_NAME=mymaster\n' "${sentinels}"
+    printf 'REDIS_PASSWORD=%s\nREDIS_SENTINEL_PASSWORD=%s\nTELEMETRY_ENABLED=false\n' "${REDIS_PASSWORD}" "${REDIS_PASSWORD}"
+  fi
+  if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
+    printf 'LICENSE_KEY=%s\n' "${INFISICAL_LICENSE_KEY}"
+    # Only the audit-streaming test (AUD-02) sends to an in-cluster collector.
+    printf 'AUDIT_LOG_STREAM_ALLOW_INTERNAL_IP=true\n'
+  fi
+}
+if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then info "enterprise license key loaded from INFISICAL_LICENSE_KEY"
+else warn "INFISICAL_LICENSE_KEY not set: enterprise-only tests will be skipped"; fi
+secret_env | secret_apply "${NS_INFISICAL}" infisical-secrets
+# Infisical reads the Secret only at startup; a checksum on the pod template restarts the
+# pods when its contents change (for example, a license added to an existing install).
+SECRET_CHECKSUM="$(secret_env | openssl dgst -sha256 | awk '{print $NF}')"
 info "Kubernetes Secret ${NS_INFISICAL}/infisical-secrets written"
 
 step "Helm install infisical-standalone ${CHART_INFISICAL_VERSION}"
 image="infisical/infisical"; [[ "${INFISICAL_FIPS}" == "true" ]] && image="infisical/infisical-fips"
+SC="$(storage_class_flag)"
 values="${STATE_DIR}/infisical-values.yaml"
-if default_profile; then
-# The documented values: image, ingress hostname, and the bundled data stores.
-# The chart's sample Postgres and Redis passwords are replaced with generated ones.
-cat > "${values}" <<EOF
-infisical:
-  replicaCount: ${INFISICAL_REPLICAS}
-  image:
-    repository: $(image_repo "${image}")
-    tag: "${INFISICAL_IMAGE_TAG}"
-  kubeSecretRef: infisical-secrets
-ingress:
-  enabled: true
-  hostName: ${INFISICAL_HOSTNAME}
-postgresql:
-  auth: {password: "${DB_PASSWORD}"}
-redis:
-  auth: {password: "${REDIS_PASSWORD}"}
-EOF
-else
+# Values shared by both profiles. The chart's bundled ingress-nginx (controller v1.1.0)
+# is disabled; Infisical is served over HTTPS through the Gateway instead.
+# nodeTaintsPolicy Honor keeps tainted control-plane nodes out of the skew count;
+# matchLabelKeys spreads each rollout revision on its own so surge pods can schedule.
 cat > "${values}" <<EOF
 infisical:
   replicaCount: ${INFISICAL_REPLICAS}
@@ -117,8 +99,6 @@ infisical:
   resources:
     requests: {cpu: 350m, memory: 768Mi}
     limits: {memory: 1500Mi}
-  # nodeTaintsPolicy Honor keeps tainted control-plane nodes out of the skew count;
-  # matchLabelKeys spreads each rollout revision on its own so surge pods can schedule.
   topologySpreadConstraints:
     - maxSkew: 1
       topologyKey: topology.kubernetes.io/zone
@@ -145,46 +125,55 @@ infisical:
 ingress:
   enabled: false
   nginx: {enabled: false}
+EOF
+chmod 600 "${values}"
+if default_profile; then
+  # The chart's bundled PostgreSQL and Redis, with generated passwords in place of the
+  # chart's samples and the configured StorageClass.
+  cat >> "${values}" <<EOF
+postgresql:
+  image: {registry: "${MIRROR_REGISTRY:-mirror.gcr.io}"}
+  auth: {password: "${DB_PASSWORD}"}
+  primary:
+    persistence: {enabled: ${BUNDLED_PERSISTENCE}, storageClass: "${SC}"}
+redis:
+  image: {registry: "${MIRROR_REGISTRY:-mirror.gcr.io}"}
+  auth: {password: "${REDIS_PASSWORD}"}
+  master:
+    persistence: {enabled: ${BUNDLED_PERSISTENCE}, storageClass: "${SC}"}
+EOF
+  [[ "${BUNDLED_PERSISTENCE}" == "true" ]] || warn "bundled PostgreSQL and Redis run without persistent volumes (BUNDLED_PERSISTENCE=false); data is lost when those pods restart"
+else
+  cat >> "${values}" <<EOF
 postgresql: {enabled: false}
 redis: {enabled: false}
 EOF
 fi
 h repo add infisical-helm-charts https://dl.cloudsmith.io/public/infisical/helm-charts/helm/charts/ >/dev/null 2>&1 || true
 h repo update infisical-helm-charts >/dev/null || warn "helm repo update failed; using the cached index"
-helm_install() {
-  h upgrade --install "${RELEASE}" infisical-helm-charts/infisical-standalone --version "${CHART_INFISICAL_VERSION}" \
-    --namespace "${NS_INFISICAL}" -f "${values}" --timeout "$1" >/dev/null
-}
-if default_profile; then
-  # The documented install runs ingress-nginx's admission Job as a pre-install hook.
-  # When Pod Security rejects it, Helm waits for the hook until it times out.
-  if ! helm_install 4m 2>"${EVIDENCE_DIR}/helm-install-first-attempt.txt"; then
-    relax_if_rejected "${NS_INFISICAL}" DLT-01
-    h uninstall "${RELEASE}" -n "${NS_INFISICAL}" --wait >/dev/null 2>&1 || true
-    helm_install 10m
-  fi
-  sleep 20
-  relax_if_rejected "${NS_INFISICAL}" DLT-01
-else
-  helm_install 10m
+# The upgrade test (UPG-01) moves the running image past the chart's appVersion. When no
+# tag is configured, keep the running one, so a re-run never downgrades a migrated database.
+running_tag="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://' || true)"
+if [[ -z "${INFISICAL_IMAGE_TAG}" && -n "${running_tag}" ]]; then
+  sed -i.bak "s|^    tag: \"\"|    tag: \"${running_tag}\"|" "${values}" && rm -f "${values}.bak"
+  info "keeping the running image tag ${running_tag}"
 fi
+h upgrade --install "${RELEASE}" infisical-helm-charts/infisical-standalone --version "${CHART_INFISICAL_VERSION}" \
+  --namespace "${NS_INFISICAL}" -f "${values}" --timeout 10m >/dev/null
 info "values saved to ${values}"
 # The chart defines only a readiness probe, so a pod that hangs during startup is never
-# restarted. Add a startup probe (up to 10 minutes) and a liveness probe.
-k -n "${NS_INFISICAL}" patch deploy infisical-infisical-standalone-infisical --type=json -p='[
-  {"op":"add","path":"/spec/template/spec/containers/0/startupProbe","value":{"httpGet":{"path":"/api/status","port":8080},"periodSeconds":10,"failureThreshold":60,"timeoutSeconds":5}},
-  {"op":"add","path":"/spec/template/spec/containers/0/livenessProbe","value":{"httpGet":{"path":"/api/status","port":8080},"periodSeconds":20,"failureThreshold":6,"timeoutSeconds":5}}
-]' >/dev/null
-info "added startup and liveness probes"
-default_profile && delta DLT-02 "added a startup probe and a liveness probe to the Infisical Deployment" \
-  "the chart has only a readiness probe, so a pod that hangs at startup is never restarted"
+# restarted. Add a startup probe (up to 10 minutes), a liveness probe, and a preStop
+# delay that keeps a terminating pod serving until it has left the Service endpoints.
+k -n "${NS_INFISICAL}" patch deploy infisical-infisical-standalone-infisical --type=json --patch-file "${REPO_ROOT}/manifests/infisical-probes-patch.yaml" >/dev/null
+info "added startup and liveness probes and a preStop delay"
+k -n "${NS_INFISICAL}" patch deploy infisical-infisical-standalone-infisical --type=merge \
+  -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"infisical.com/secret-checksum\":\"${SECRET_CHECKSUM}\"}}}}}" >/dev/null
 if ! k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=900s; then
   k -n "${NS_INFISICAL}" logs -l component=infisical --tail=200 2>&1 | grep -E '"severity":"ERROR"' | jq -r '.err.message // .msg' 2>/dev/null | sort -u | head -5 | sed 's/^/    /'
   die "Infisical pods did not become ready"
 fi
 
-if ! default_profile; then
-step "PodDisruptionBudget and HTTPRoute"
+step "PodDisruptionBudget"
 k apply -f - >/dev/null <<EOF
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -192,7 +181,32 @@ metadata: {name: infisical, namespace: ${NS_INFISICAL}}
 spec:
   maxUnavailable: 1
   selector: {matchLabels: {component: infisical}}
----
+EOF
+capture infisical-pods -- k -n "${NS_INFISICAL}" get pods -o wide -l component=infisical
+
+step "Bootstrap"
+api_connect
+if [[ -z "$(state_get ADMIN_TOKEN)" ]]; then
+  ADMIN_PASSWORD="$(state_get_or_create ADMIN_PASSWORD 'rand_b64 24')"
+  # Bootstrap over the port-forward, so the password never crosses the network.
+  export ADMIN_PASSWORD
+  resp="$(jq -cn --arg e "${INFISICAL_ADMIN_EMAIL}" --arg o "${INFISICAL_ORG_NAME}" '{email:$e,password:env.ADMIN_PASSWORD,organization:$o}' \
+    | curl -sf -X POST "${API_URL}/api/v1/admin/bootstrap" -H 'Content-Type: application/json' --data-binary @-)" \
+    || die "bootstrap failed. If the instance was already set up, put ADMIN_TOKEN and ORG_ID in ${STATE_DIR}/credentials.env"
+  state_set ADMIN_TOKEN "$(jq -r .identity.credentials.token <<<"${resp}")"
+  state_set ORG_ID "$(jq -r .organization.id <<<"${resp}")"
+  info "bootstrapped org ${INFISICAL_ORG_NAME}; admin login ${INFISICAL_ADMIN_EMAIL}, password in ${STATE_DIR}/credentials.env"
+else
+  api GET "/api/v2/organizations/$(state_get ORG_ID)/identity-memberships" >/dev/null 2>&1 \
+    || die "the saved admin token does not work against this instance (it was reinstalled or its data was lost). Remove the old install, move ${STATE_DIR} aside, and install again"
+  info "already bootstrapped"
+fi
+ORG_ID="$(state_get ORG_ID)"
+
+# Publish the route only after the first administrator exists, so nobody else can
+# bootstrap the instance through the Gateway.
+step "HTTPRoute"
+k apply -f - >/dev/null <<EOF
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata: {name: infisical, namespace: ${NS_INFISICAL}}
@@ -202,23 +216,7 @@ spec:
   rules:
     - backendRefs: [{name: infisical-infisical-standalone-infisical, port: 8080}]
 EOF
-fi
-capture infisical-pods -- k -n "${NS_INFISICAL}" get pods -o wide -l component=infisical
-
-step "Bootstrap"
-api_connect
-if [[ -z "$(state_get ADMIN_TOKEN)" ]]; then
-  ADMIN_PASSWORD="$(state_get_or_create ADMIN_PASSWORD 'rand_b64 24')"
-  body="$(jq -cn --arg e "${INFISICAL_ADMIN_EMAIL}" --arg p "${ADMIN_PASSWORD}" --arg o "${INFISICAL_ORG_NAME}" '{email:$e,password:$p,organization:$o}')"
-  resp="$(curl -sf -X POST "${API_URL}/api/v1/admin/bootstrap" -H 'Content-Type: application/json' -d "${body}")" \
-    || die "bootstrap failed. If the instance was already set up, put ADMIN_TOKEN and ORG_ID in ${STATE_DIR}/credentials.env"
-  state_set ADMIN_TOKEN "$(jq -r .identity.credentials.token <<<"${resp}")"
-  state_set ORG_ID "$(jq -r .organization.id <<<"${resp}")"
-  info "bootstrapped org ${INFISICAL_ORG_NAME}; admin login ${INFISICAL_ADMIN_EMAIL}, password in ${STATE_DIR}/credentials.env"
-else
-  info "already bootstrapped"
-fi
-ORG_ID="$(state_get ORG_ID)"
+info "https://${INFISICAL_HOSTNAME} routed to Infisical"
 
 step "Verify"
 cfg="$(api GET /api/v1/admin/config)"
@@ -231,7 +229,10 @@ ready="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisi
 [[ "${ready}" == "${INFISICAL_REPLICAS}" ]] && record SRV-02 PASS "${ready}/${INFISICAL_REPLICAS} Infisical replicas ready" \
   || record SRV-02 FAIL "only ${ready:-0}/${INFISICAL_REPLICAS} replicas ready"
 nodes="$(k -n "${NS_INFISICAL}" get pods -l component=infisical -o jsonpath='{.items[*].spec.nodeName}' | tr ' ' '\n' | sort -u | wc -l | tr -d ' ')"
-[[ "${nodes}" -ge 2 ]] && record SRV-03 PASS "replicas spread across ${nodes} nodes" || record SRV-03 FAIL "all replicas on one node"
+workers="$(k get nodes -o json | jq '[.items[] | select(.spec.unschedulable != true and ([.spec.taints[]?.effect] | index("NoSchedule") | not))] | length')"
+want=$(( INFISICAL_REPLICAS < workers ? INFISICAL_REPLICAS : workers ))
+[[ "${nodes}" -ge "${want}" ]] && record SRV-03 PASS "replicas spread across ${nodes} nodes" "topology spread constraint, ${workers} schedulable workers" \
+  || record SRV-03 FAIL "replicas on ${nodes} nodes, expected ${want}"
 if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
   plan="$(api GET "/api/v1/organizations/${ORG_ID}/plan?refreshCache=true")"
   jq '.plan | {tier, auditLogStreams, oidcSSO, samlSSO, hsm, rbac, secretApproval, pkiEst: .pkiEst}' <<<"${plan}" > "${EVIDENCE_DIR}/license-plan.json"
@@ -239,40 +240,44 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
     || record SRV-04 FAIL "license key set but plan has no enterprise features"
 fi
 
-# default profile: through the bundled ingress-nginx, by hostname.
-if default_profile; then
-  ing_svc="$(k -n "${NS_INFISICAL}" get svc -l app.kubernetes.io/component=controller,app.kubernetes.io/name=ingress-nginx -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-  if [[ -n "${ing_svc}" ]]; then
-    lb_ip="$(k -n "${NS_INFISICAL}" get svc "${ing_svc}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
-    if [[ -n "${lb_ip}" ]]; then target="${lb_ip}:80"
-    else k -n "${NS_INFISICAL}" port-forward "svc/${ing_svc}" 18081:80 >/dev/null 2>&1 & pf=$!; sleep 3; target="127.0.0.1:18081"; fi
-    if curl -sf -H "Host: ${INFISICAL_HOSTNAME}" "http://${target}/api/status" -o "${EVIDENCE_DIR}/status-via-ingress.json"; then
-      record SRV-05 PASS "UI and API reachable through the bundled ingress-nginx at ${INFISICAL_HOSTNAME}" "${lb_ip:+LoadBalancer ${lb_ip}}"
-    else
-      record SRV-05 FAIL "ingress-nginx did not route ${INFISICAL_HOSTNAME} to Infisical"
-    fi
-    [[ -n "${pf:-}" ]] && kill "${pf}" 2>/dev/null || true
-    [[ -n "${lb_ip}" ]] && info "UI: http://${INFISICAL_HOSTNAME} (point DNS or /etc/hosts at ${lb_ip})"
+# Both profiles: HTTPS through the Gateway, verified against the internal CA. The address
+# comes from the Gateway's status, which every Gateway API controller sets. Without one
+# (no load balancer), the check port-forwards to the controller's Service: Envoy
+# Gateway's is found by its label, any other is named in GATEWAY_SERVICE (namespace/name).
+info "waiting up to 2 minutes for the Gateway to get an address"
+gw_addr_cmd="kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_GATEWAY} get gateway infisical -o jsonpath='{.status.addresses[0].value}'"
+wait_until 120 sh -c "[ -n \"\$(${gw_addr_cmd})\" ]" || true
+gw_addr="$(k -n "${NS_GATEWAY}" get gateway infisical -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)"
+pf=""; target=""
+if [[ -n "${gw_addr}" ]]; then
+  target="${gw_addr}"; tport=443; via="through the Gateway address ${gw_addr}"
+else
+  if [[ -n "${GATEWAY_SERVICE:-}" ]]; then
+    gw_ns="${GATEWAY_SERVICE%%/*}"; gw_svc="${GATEWAY_SERVICE##*/}"
   else
-    record SRV-05 FAIL "bundled ingress-nginx controller service not found"
+    gw_ns="${GATEWAY_CONTROLLER_NAMESPACE:-envoy-gateway-system}"
+    gw_svc="$(k -n "${gw_ns}" get svc -l gateway.envoyproxy.io/owning-gateway-name=infisical -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+  fi
+  if [[ -n "${gw_svc}" ]] && k -n "${gw_ns}" get svc "${gw_svc}" >/dev/null 2>&1; then
+    pf="$(port_forward "${gw_ns}" "svc/${gw_svc}" 18443:443)"; sleep 3
+    target=127.0.0.1; tport=18443; via="through a port-forward to ${gw_ns}/${gw_svc} (the Gateway has no address)"
   fi
 fi
-
-# production profile: through the Gateway, with TLS verified against the lab CA.
-gw_svc="$(k -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=infisical -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-if [[ -n "${gw_svc}" ]]; then
-  lb_ip="$(k -n envoy-gateway-system get svc "${gw_svc}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
-  if [[ -n "${lb_ip}" ]]; then target_ip="${lb_ip}"; port=443
+if [[ -z "${target}" ]]; then
+  record SRV-05 FAIL "the Gateway has no address and its Service was not found; set GATEWAY_SERVICE=<namespace>/<name>"
+else
+  # --connect-to takes an IP address or a hostname (Gateways may report either) and keeps
+  # the Infisical hostname for TLS verification and the Host header.
+  tls=(--cacert "${STATE_DIR}/lab-root-ca.pem" --connect-to "${INFISICAL_HOSTNAME}:443:${target}:${tport}")
+  # The Gateway needs a few seconds to program a new route.
+  if wait_until 90 curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}/api/status" -o "${EVIDENCE_DIR}/status-via-gateway.json" \
+     && curl -sf "${tls[@]}" "https://${INFISICAL_HOSTNAME}/" -o "${EVIDENCE_DIR}/ui-via-gateway.html" \
+     && grep -qi '<html' "${EVIDENCE_DIR}/ui-via-gateway.html"; then
+    record SRV-05 PASS "UI and API served over HTTPS through the Gateway, certificate verified against the internal CA" "${via}"
   else
-    k -n envoy-gateway-system port-forward "svc/${gw_svc}" 18443:443 >/dev/null 2>&1 & pf=$!; sleep 3; target_ip=127.0.0.1; port=18443
+    record SRV-05 FAIL "HTTPS through the Gateway failed" "${via}"
   fi
-  if curl -sf --cacert "${STATE_DIR}/lab-root-ca.pem" --resolve "${INFISICAL_HOSTNAME}:${port}:${target_ip}" \
-       "https://${INFISICAL_HOSTNAME}:${port}/api/status" -o "${EVIDENCE_DIR}/status-via-gateway.json"; then
-    record SRV-05 PASS "HTTPS through the Gateway with a certificate from the internal CA"
-  else
-    record SRV-05 FAIL "Gateway HTTPS check failed"
-  fi
-  [[ -n "${pf:-}" ]] && kill "${pf}" 2>/dev/null || true
-  [[ -n "${lb_ip}" ]] && info "UI: https://${INFISICAL_HOSTNAME} (point DNS or /etc/hosts at ${lb_ip})"
+  [[ -n "${pf}" ]] && kill "${pf}" 2>/dev/null || true
+  [[ -n "${gw_addr}" ]] && info "UI: https://${INFISICAL_HOSTNAME} (point DNS at ${gw_addr}; trust ${STATE_DIR}/lab-root-ca.pem)"
 fi
 step "Infisical ready"

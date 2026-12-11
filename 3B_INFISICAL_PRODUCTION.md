@@ -1,13 +1,15 @@
 # Infisical Deployment - Option B - Production layout
 
-Option B replaces the chart's bundled data stores and ingress with components sized for production. The scripts in `scripts/` deploy this layout when `INSTALL_PROFILE="production"` is set in `config.env`.
+Option B replaces the chart's bundled data stores with highly available ones and adds NetworkPolicies. The scripts in `scripts/` deploy this layout when `INSTALL_PROFILE="production"` is set in `config.env`.
+
+> **Status:** Option B has been exercised on a local kind cluster that mimics VKS (`hack/kind/`). It has not yet been run on VKS; the published results in [Step 5](5_VALIDATION.md) cover Option A.
 
 ## Architecture
 
 | Layer | Component | Configuration |
 |---|---|---|
-| Ingress | Gateway API (Envoy Gateway, or an existing GatewayClass such as the Contour Supervisor Service) | HTTPS with a certificate from a cert-manager CA |
-| Application | Infisical, 3 replicas | Spread across zones and nodes, PodDisruptionBudget (`maxUnavailable: 1`), startup and liveness probes |
+| Ingress | Gateway API (Envoy Gateway, or another controller running in the workload cluster), as in Option A | HTTPS with a certificate from a cert-manager CA |
+| Application | Infisical, 3 replicas | Spread across zones and nodes, PodDisruptionBudget (`maxUnavailable: 1`), startup and liveness probes, preStop delay |
 | Database | PostgreSQL 17 on CloudNativePG, 3 instances | Verified TLS (`sslmode=verify-full`), read-replica pool, separate audit-log database |
 | Cache and queues | Redis, 3 nodes with Sentinel | Password authentication |
 | Network | Default-deny NetworkPolicies | The Infisical API accepts traffic only from namespaces labeled `infisical.com/client=true` |
@@ -22,7 +24,7 @@ All Infisical, database, and cache pods run under the `restricted` Pod Security 
 cp config.env.example config.env
 ```
 
-Set `KUBE_CONTEXT`, `STORAGE_CLASS`, `INFISICAL_HOSTNAME`, and `INSTALL_PROFILE="production"`. To use the Contour Supervisor Service instead of Envoy Gateway, set `GATEWAY_CLASS` to its GatewayClass name.
+Set `KUBE_CONTEXT`, `STORAGE_CLASS`, `INFISICAL_HOSTNAME`, and `INSTALL_PROFILE="production"`. To use a Gateway API controller already installed in the workload cluster instead of Envoy Gateway, set `GATEWAY_CLASS` to its GatewayClass and `GATEWAY_CONTROLLER_NAMESPACE` to the namespace its proxies run in (the NetworkPolicy admits traffic from there). A Gateway API controller installed as a Supervisor Service is not available inside the workload cluster.
 
 ### 2. Deploy the platform and Infisical
 
@@ -35,7 +37,7 @@ make install
 
 ### 3. Values reference
 
-The Infisical settings this layout adds to the chart values:
+The settings this layout changes from Option A's values (`manifests/infisical-values.yaml`), which already disable the bundled ingress-nginx:
 
 ```yaml
 infisical:
@@ -53,9 +55,6 @@ infisical:
       nodeTaintsPolicy: Honor
       matchLabelKeys: [pod-template-hash]
       labelSelector: {matchLabels: {component: infisical}}
-ingress:
-  enabled: false
-  nginx: {enabled: false}
 postgresql: {enabled: false}
 redis: {enabled: false}
 ```
@@ -74,6 +73,6 @@ The `infisical-secrets` Secret for this layout sets these keys in addition to th
 
 ## Operations notes
 * After repeated failovers in a short window, a CloudNativePG replica can stop with `requested timeline is not a child of this server's history`. Delete the replica's PVC and pod; CloudNativePG re-clones it from the primary.
-* Back up `ENCRYPTION_KEY` with the database backups. Restores were validated with `pg_dump` into a new CloudNativePG cluster and the original key (test DR-01).
+* Back up `ENCRYPTION_KEY` with the database backups. Test DR-01 restores a `pg_dump` backup into a new CloudNativePG cluster and checks that a new Infisical instance with the original key returns the same secrets and identities. The audit-log database (`infisical_audit`) is backed up separately.
 
 Continue with [Step 4. Workload Integrations](4_WORKLOAD_INTEGRATIONS.md).

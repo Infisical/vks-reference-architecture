@@ -5,12 +5,20 @@ SHELL := /usr/bin/env bash
 SCRIPTS := scripts
 
 .DEFAULT_GOAL := help
-.PHONY: help all preflight mirror-images platform install configure integrations validate report teardown kind-up kind-down lint
+# The stages share credentials and cluster state; never run them in parallel.
+.NOTPARALLEL:
+.PHONY: help all preflight mirror-images platform install configure integrations validate report kind-up kind-down lint
 
 help: ## Show the available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-all: preflight platform install configure integrations validate report ## Install, validate, and write the report
+# Stages that record a failed test exit 3: the run continues and exits non-zero at the end.
+# Any other error stops the run.
+all: ## Install, validate, and write the report (limit tests with TESTS="ROT ISO"; exits non-zero if a test fails)
+	@rc=0; for stage in preflight platform install configure integrations validate; do \
+	  if [ $$stage = validate ]; then $(SCRIPTS)/validate.sh $(TESTS); else $(SCRIPTS)/$$stage.sh; fi; status=$$?; \
+	  if [ $$status -eq 3 ]; then rc=3; elif [ $$status -ne 0 ]; then exit $$status; fi; \
+	done; $(SCRIPTS)/report.sh || rc=$$?; exit $$rc
 
 preflight: ## Record cluster facts, Pod Security defaults, and outbound access
 	@$(SCRIPTS)/preflight.sh
@@ -33,11 +41,8 @@ integrations: ## Deploy the Secrets Operator, Agent Injector, CSI provider, and 
 validate: ## Run the validation tests (limit with TESTS="ROT ISO")
 	@$(SCRIPTS)/validate.sh $(TESTS)
 
-report: ## Write evidence/ra-evidence.md with the reference architecture tables
+report: ## Write $$STATE_DIR/evidence/ra-evidence.md with the reference architecture tables
 	@$(SCRIPTS)/report.sh
-
-teardown: ## Remove everything the scripts installed
-	@$(SCRIPTS)/teardown.sh
 
 kind-up: ## Create the local kind cluster that behaves like VKS
 	@hack/kind/up.sh
@@ -46,6 +51,6 @@ kind-down: ## Delete the local kind cluster
 	@hack/kind/down.sh
 
 lint: ## Check shell scripts and YAML
-	@bash -n $(SCRIPTS)/*.sh $(SCRIPTS)/lib/*.sh hack/kind/*.sh
-	@command -v shellcheck >/dev/null && shellcheck -S warning $(SCRIPTS)/*.sh $(SCRIPTS)/lib/*.sh || echo "shellcheck not installed; syntax check only"
-	@command -v yamllint >/dev/null && yamllint -d relaxed manifests || echo "yamllint not installed; skipped YAML lint"
+	@for f in $(SCRIPTS)/*.sh $(SCRIPTS)/lib/*.sh hack/kind/*.sh; do bash -n "$$f" || exit 1; done
+	@if command -v shellcheck >/dev/null; then shellcheck -S warning -x $(SCRIPTS)/*.sh $(SCRIPTS)/lib/*.sh hack/kind/*.sh; else echo "shellcheck not installed; syntax check only"; fi
+	@if command -v yamllint >/dev/null; then yamllint -d relaxed manifests; else echo "yamllint not installed; skipped YAML lint"; fi

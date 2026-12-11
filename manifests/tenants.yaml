@@ -1,0 +1,33 @@
+# Example tenant namespaces and the service accounts their workloads use to
+# authenticate to Infisical. The service accounts have no cluster-level permissions.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-payments
+  labels:
+    infisical.com/client: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-checkout
+  labels:
+    infisical.com/client: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: payments-app, namespace: team-payments}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: payments-cert-issuer, namespace: team-payments}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: checkout-app, namespace: team-checkout}
