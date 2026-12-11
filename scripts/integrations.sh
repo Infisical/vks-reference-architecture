@@ -33,17 +33,21 @@ k label namespace "${NS_OPERATOR}" --overwrite infisical.com/client=true >/dev/n
 h upgrade --install infisical-operator infisical-helm-charts/secrets-operator --version "${CHART_OPERATOR_VERSION}" \
   --namespace "${NS_OPERATOR}" \
   --set controllerManager.manager.image.repository="$(image_repo docker.io/infisical/kubernetes-operator)" \
-  --set hostAPI="${INTERNAL_URL}/api" \
+  --set hostAPI="${INFISICAL_INTERNAL_URL}/api" \
   --set namespaceIsolation=true \
+  --set "scopedNamespaces={${NS_APPS}}" --set scopedRBAC=true \
   --set controllerManager.replicas=2 \
   --wait --timeout 5m >/dev/null
-info "operator running with 2 replicas (leader election), namespace isolation on"
+info "operator running with 2 replicas (leader election), scoped to ${NS_APPS} with namespaced RBAC"
 
 k apply -f - >/dev/null <<EOF
 apiVersion: secrets.infisical.com/v1beta1
 kind: InfisicalConnection
 metadata: {name: infisical, namespace: ${NS_APPS}}
-spec: {address: "${INTERNAL_URL}"}
+spec:
+  address: "${INFISICAL_INTERNAL_URL}"
+  tls:
+    caCertificate: {name: lab-root-ca, namespace: ${NS_APPS}, key: ca.crt}
 ---
 apiVersion: secrets.infisical.com/v1beta1
 kind: InfisicalAuth
@@ -138,7 +142,7 @@ metadata: {name: checkout-agent, namespace: ${NS_APPS_B}}
 data:
   config.yaml: |
     infisical:
-      address: "${INTERNAL_URL}"
+      address: "${INFISICAL_INTERNAL_URL}"
       auth:
         type: kubernetes
         config:
@@ -234,7 +238,9 @@ metadata: {name: payments-worker, namespace: ${NS_APPS}}
 spec:
   provider: infisical
   parameters:
-    infisicalUrl: "${INTERNAL_URL}"
+    infisicalUrl: "${INFISICAL_INTERNAL_URL}"
+    caCertificate: |
+$(sed 's/^/      /' "${STATE_DIR}/lab-root-ca.pem")
     authMethod: kubernetes
     identityId: "${PAYMENTS_ID}"
     projectId: "${PAYMENTS_PROJECT}"
@@ -326,7 +332,9 @@ apiVersion: infisical-issuer.infisical.com/v1alpha1
 kind: Issuer
 metadata: {name: infisical, namespace: ${NS_APPS}}
 spec:
-  url: "${INTERNAL_URL}"
+  url: "${INFISICAL_INTERNAL_URL}"
+  tls:
+    caCertificate: {name: lab-root-ca, namespace: ${NS_APPS}, key: ca.crt}
   application: payments-services
   profile: internal-tls
   authentication:

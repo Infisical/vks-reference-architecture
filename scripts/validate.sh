@@ -76,27 +76,31 @@ spec:
       command: [sh, -c]
       args:
         - |
-          url="${INTERNAL_URL}"
+          url="${INFISICAL_INTERNAL_URL}"
           login() {
             jwt=\$(cat /var/run/secrets/infisical/token)
-            curl -s --max-time 5 -X POST "\$url/api/v1/auth/kubernetes-auth/login" -H 'Content-Type: application/json' \
+            curl -s --cacert /ca/ca.crt --max-time 5 -X POST "\$url/api/v1/auth/kubernetes-auth/login" -H 'Content-Type: application/json' \
               -d "{\"identityId\":\"${PAYMENTS_ID}\",\"jwt\":\"\$jwt\"}" | sed -n 's/.*"accessToken":"\([^"]*\)".*/\1/p'
           }
           token=""
           while true; do
             [ -z "\$token" ] && token=\$(login)
-            code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H "Authorization: Bearer \$token" \
+            code=\$(curl -s --cacert /ca/ca.crt -o /dev/null -w '%{http_code}' --max-time 3 -H "Authorization: Bearer \$token" \
               "\$url/api/v4/secrets/API_KEY?projectId=${PAYMENTS_PROJECT}&environment=prod&secretPath=/")
             [ "\$code" = 401 ] && token=""
             echo "\$(date +%s) \$code"
             sleep 0.5
           done
-      volumeMounts: [{name: token, mountPath: /var/run/secrets/infisical, readOnly: true}]
+      volumeMounts:
+        - {name: token, mountPath: /var/run/secrets/infisical, readOnly: true}
+        - {name: ca, mountPath: /ca, readOnly: true}
       resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 64Mi}}
   volumes:
     - name: token
       projected:
         sources: [{serviceAccountToken: {audience: infisical, expirationSeconds: 3600, path: token}}]
+    - name: ca
+      configMap: {name: lab-root-ca}
 EOF
   k -n "${NS_APPS}" wait pod/"${name}" --for=condition=Ready --timeout=120s >/dev/null
   sleep 5
@@ -217,26 +221,38 @@ if want ISO; then
   fi
   rm -f "${out}"
 
-  if default_profile; then
-    record ISO-05 SKIP "Option A creates no NetworkPolicies (Option B covers this)"
-    record ISO-06 SKIP "Option A creates no NetworkPolicies (Option B covers this)"
-  else
   ensure_namespace untrusted restricted
   # Prints the HTTP code (000 on timeout), or "noprobe" if the probe pod never ran.
+  # Usage: net_probe NAMESPACE URL [CA_CONFIGMAP]
   net_probe() {
+    local ns="$1" url="$2" cm="${3:-}" vols="" mounts="" ca_args=""
+    if [[ -n "${cm}" ]]; then
+      vols=",\"volumes\":[{\"name\":\"ca\",\"configMap\":{\"name\":\"${cm}\"}}]"
+      mounts=",\"volumeMounts\":[{\"name\":\"ca\",\"mountPath\":\"/ca\",\"readOnly\":true}]"
+      ca_args="\"--cacert\",\"/ca/ca.crt\","
+    fi
     local out
-    out="$(k -n "$1" run "net-probe-$RANDOM" --rm -i --restart=Never --quiet --image="${CURL_IMAGE}" --pod-running-timeout=90s \
-      --overrides="{\"spec\":{\"securityContext\":${POD_SC},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[\"-s\",\"-o\",\"/dev/null\",\"-w\",\"probe:%{http_code}\",\"--max-time\",\"5\",\"${INTERNAL_URL}/api/status\"],\"securityContext\":${CTR_SC}}]}}" 2>/dev/null || true)"
+    out="$(k -n "${ns}" run "net-probe-$RANDOM" --rm -i --restart=Never --quiet --image="${CURL_IMAGE}" --pod-running-timeout=90s \
+      --overrides="{\"spec\":{\"securityContext\":${POD_SC}${vols},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[${ca_args}\"-s\",\"-o\",\"/dev/null\",\"-w\",\"probe:%{http_code}\",\"--max-time\",\"5\",\"${url}/api/status\"],\"securityContext\":${CTR_SC}${mounts}}]}}" 2>/dev/null || true)"
     [[ "${out}" == *probe:* ]] && echo "${out##*probe:}" | cut -c1-3 || echo noprobe
   }
-  control="$(net_probe "${NS_APPS}")"
-  [[ "${control}" == 200 ]] && record ISO-06 PASS "labeled tenant namespace reaches the Infisical API" || record ISO-06 FAIL "tenant namespace blocked or probe failed: ${control}"
-  code="$(net_probe untrusted)"
-  if [[ "${control}" != 200 ]]; then record ISO-05 FAIL "control probe failed, so a blocked result proves nothing" "control: ${control}"
-  elif [[ "${code}" == 000 ]]; then record ISO-05 PASS "pods in an unlabeled namespace cannot reach the Infisical API" "connection timed out; control HTTP 200"
-  else record ISO-05 FAIL "unlabeled namespace probe returned ${code}"; fi
-  k delete namespace untrusted --wait=false >/dev/null
+  direct="http://infisical-infisical-standalone-infisical.${NS_INFISICAL}.svc.cluster.local:8080"
+  # Control: a tenant pod reaches Infisical through the Gateway over verified HTTPS.
+  control="$(net_probe "${NS_APPS}" "${INFISICAL_INTERNAL_URL}" lab-root-ca)"
+  [[ "${control}" == 200 ]] && record ISO-06 PASS "a tenant pod reaches Infisical through the Gateway over HTTPS, certificate verified" \
+    || record ISO-06 FAIL "tenant pod could not reach Infisical through the Gateway: ${control}"
+  if [[ "${control}" != 200 ]]; then
+    record ISO-05 FAIL "control probe failed, so a blocked result proves nothing" "control: ${control}"
+  else
+    tenant_direct="$(net_probe "${NS_APPS}" "${direct}")"
+    other_direct="$(net_probe untrusted "${direct}")"
+    if [[ "${tenant_direct}" == 000 && "${other_direct}" == 000 ]]; then
+      record ISO-05 PASS "no pod reaches the Infisical pods directly; only the Gateway does (NetworkPolicy)" "tenant and unrelated namespaces both timed out; control HTTP 200"
+    else
+      record ISO-05 FAIL "Infisical pods reachable without the Gateway" "tenant: ${tenant_direct}, unrelated namespace: ${other_direct}"
+    fi
   fi
+  k delete namespace untrusted --wait=false >/dev/null
 fi
 
 # ===========================================================================
@@ -271,9 +287,10 @@ if want HA; then
   wait_healthy
   step "HA-03: delete the Redis master"
   redis_pw="$(state_get REDIS_PASSWORD)"
+  REDIS_CLI_TLS=""; [[ "${REDIS_TLS}" == true ]] && REDIS_CLI_TLS="--tls --cacert /opt/bitnami/redis/certs/ca.crt"
   master_pod=""
   for p in $(k -n "${NS_DATA}" get pods -l app.kubernetes.io/instance=redis -o jsonpath='{.items[*].metadata.name}'); do
-    if k -n "${NS_DATA}" exec "${p}" -c redis -- env REDISCLI_AUTH="${redis_pw}" redis-cli info replication 2>/dev/null | grep -q '^role:master'; then
+    if k -n "${NS_DATA}" exec "${p}" -c redis -- env REDISCLI_AUTH="${redis_pw}" redis-cli ${REDIS_CLI_TLS} info replication 2>/dev/null | grep -q '^role:master'; then
       master_pod="${p}"; break
     fi
   done
@@ -283,7 +300,7 @@ if want HA; then
   sleep 60
   new_master=""
   for p in $(k -n "${NS_DATA}" get pods -l app.kubernetes.io/instance=redis -o jsonpath='{.items[*].metadata.name}'); do
-    k -n "${NS_DATA}" exec "${p}" -c redis -- env REDISCLI_AUTH="${redis_pw}" redis-cli info replication 2>/dev/null | grep -q '^role:master' && new_master="${p}"
+    k -n "${NS_DATA}" exec "${p}" -c redis -- env REDISCLI_AUTH="${redis_pw}" redis-cli ${REDIS_CLI_TLS} info replication 2>/dev/null | grep -q '^role:master' && new_master="${p}"
   done
   info "Redis master after failover: ${new_master:-unknown}"
   result="$(probe_stop ha-03-probe)"
@@ -297,6 +314,9 @@ if want HA; then
   node="$(k -n "${NS_INFISICAL}" get pod -l component=infisical -o jsonpath='{.items[*].spec.nodeName}' | tr ' ' '\n' | grep -v -x "${primary_node}" | head -1)"
   k get pods -A -o wide --field-selector "spec.nodeName=${node}" --no-headers | awk '{print $1"/"$2}' > "${EVIDENCE_DIR}/ha-04-pods-on-node.txt"
   [[ -n "${node}" ]] || die "no worker node to drain"
+  if [[ "$(state_get INSTALLED_LOCAL_PATH)" == true ]]; then
+    record HA-04 SKIP "node-local storage: a drained node's volumes cannot move to another node (needs vSphere volumes)"
+  else
   # The probe runs on another node, so the drain does not evict the probe itself.
   probe_start ha-04-probe "${node}"
   trap 'k uncordon "${node}" >/dev/null 2>&1 || true; on_exit' EXIT
@@ -313,6 +333,7 @@ if want HA; then
   fi
   k uncordon "${node}" >/dev/null
   trap on_exit EXIT
+  fi
   k -n "${NS_INFISICAL}" rollout status deploy/infisical-infisical-standalone-infisical --timeout=300s >/dev/null || warn "Infisical not fully ready after uncordon"
   fi
 fi
@@ -348,9 +369,14 @@ if want DR && default_profile; then
 elif want DR; then
   step "DR-01: back up, restore into a fresh cluster, decrypt with the escrowed key"
   primary="$(k -n "${NS_DATA}" get cluster.postgresql.cnpg.io infisical-db -o jsonpath='{.status.currentPrimary}')"
-  dump="${STATE_DIR}/backup-$(date -u +%Y%m%dT%H%M%SZ).dump"
-  k -n "${NS_DATA}" exec "${primary}" -c postgres -- pg_dump -Fc -d infisical > "${dump}"
-  info "logical backup $(du -h "${dump}" | cut -f1) -> ${dump}"
+  # Encrypted at rest, as Infisical's hardening guide shows (gpg, AES-256, symmetric).
+  require gpg
+  dump="${STATE_DIR}/backup-$(date -u +%Y%m%dT%H%M%SZ).dump.gpg"
+  passfile="${STATE_DIR}/escrow/backup-passphrase"
+  [[ -s "${passfile}" ]] || { rand_b64 32 > "${passfile}"; chmod 600 "${passfile}"; }
+  k -n "${NS_DATA}" exec "${primary}" -c postgres -- pg_dump -Fc -d infisical \
+    | gpg --batch --yes --quiet --symmetric --cipher-algo AES256 --passphrase-file "${passfile}" --output "${dump}"
+  info "encrypted logical backup $(du -h "${dump}" | cut -f1) -> ${dump} (passphrase in ${passfile})"
 
   ensure_namespace dr-restore restricted
   source "${STATE_DIR}/escrow/infisical-root-keys.env"
@@ -391,7 +417,8 @@ EOF
   k -n dr-restore wait cluster.postgresql.cnpg.io/dr-db --for=condition=Ready --timeout=600s >/dev/null || warn "restore database not ready"
   k -n dr-restore wait pod/dr-redis --for=condition=Ready --timeout=120s >/dev/null || warn "restore Redis not ready"
   restore_ok=true
-  k -n dr-restore exec -i dr-db-1 -c postgres -- pg_restore --no-owner --no-privileges --role=infisical --exit-on-error -d infisical < "${dump}" 2>"${EVIDENCE_DIR}/dr-restore.txt" || restore_ok=false
+  k -n dr-restore exec -i dr-db-1 -c postgres -- pg_restore --no-owner --no-privileges --role=infisical --exit-on-error -d infisical \
+    < <(gpg --batch --quiet --decrypt --passphrase-file "${passfile}" "${dump}") 2>"${EVIDENCE_DIR}/dr-restore.txt" || restore_ok=false
   img="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}')"
   k apply -f - >/dev/null <<EOF
 apiVersion: v1

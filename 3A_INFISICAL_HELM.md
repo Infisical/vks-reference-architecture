@@ -8,7 +8,7 @@ Install Infisical with the `infisical-standalone` Helm chart, following [Infisic
 The chart deploys PostgreSQL and Redis as single instances. For highly available data stores, see [Option B](3B_INFISICAL_PRODUCTION.md).
 
 ## Versions
-* `infisical-standalone` Helm chart 1.12.6 (Infisical v0.167.16)
+* `infisical-standalone` Helm chart 1.12.14 (Infisical v0.167.24)
 * Envoy Gateway 1.8.6 (Gateway API controller, built for Gateway API v1.5.1)
 * Gateway API v1.5.1 and cert-manager 1.21.2, both from VKS packages
 
@@ -80,7 +80,7 @@ Edit `manifests/infisical-values.yaml`: set the storage class and generate the P
 helm repo add infisical-helm-charts https://dl.cloudsmith.io/public/infisical/helm-charts/helm/charts/
 helm repo update
 helm upgrade --install infisical infisical-helm-charts/infisical-standalone \
-  --version 1.12.6 --namespace infisical -f manifests/infisical-values.yaml
+  --version 1.12.14 --namespace infisical -f manifests/infisical-values.yaml
 ```
 
 The chart puts the PostgreSQL and Redis passwords in the Infisical Deployment's environment as plain values. Limit `get` on Deployments and Pods in the `infisical` namespace to administrators.

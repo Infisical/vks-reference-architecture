@@ -14,7 +14,7 @@ The Secrets Operator writes secrets into Kubernetes Secrets by design. Choose th
 `make configure` and `make integrations` perform every step on this page, including the Infisical projects, identities, and CA. The manual steps follow.
 
 ## Versions
-* Helm charts: Secrets Operator 0.11.19, Agent Injector 0.1.13, CSI provider 0.2.4 (provider image v0.0.10), Secrets Store CSI driver 1.6.2, PKI Issuer 1.1.0 (image v1.1.0)
+* Helm charts: Secrets Operator 0.11.22, Agent Injector 0.1.13, CSI provider 0.2.4 (provider image v0.0.10), Secrets Store CSI driver 1.6.2, PKI Issuer 1.2.0 (image v1.1.0)
 
 ## References
 * [Kubernetes Auth](https://infisical.com/docs/documentation/platform/identities/kubernetes-auth)
@@ -64,12 +64,13 @@ kubectl -n team-payments create secret generic infisical-identity-payments-cert-
 ```bash
 kubectl create namespace infisical-operator
 kubectl label namespace infisical-operator pod-security.kubernetes.io/enforce=restricted
-helm upgrade --install infisical-operator infisical-helm-charts/secrets-operator --version 0.11.19 \
-  --namespace infisical-operator --set namespaceIsolation=true
+helm upgrade --install infisical-operator infisical-helm-charts/secrets-operator --version 0.11.22 \
+  --namespace infisical-operator --set namespaceIsolation=true \
+  --set "scopedNamespaces={team-payments}" --set scopedRBAC=true
 kubectl apply -f manifests/operator-static-secret.yaml
 ```
 
-The Operator's ClusterRole can read and write Secrets in every namespace. `namespaceIsolation=true` limits which namespaces its custom resources can reference, not its RBAC.
+`scopedNamespaces` and `scopedRBAC` limit the Operator to the listed namespaces, with a Role in each instead of a cluster-wide ClusterRole, so it cannot read or write Secrets anywhere else. `namespaceIsolation=true` also keeps each custom resource to objects in its own namespace. Add a namespace to the list for each team that uses the Operator.
 
 Expected: `kubectl -n team-payments get secret payments-api-env` lists the project's secrets, and `payments-api` pods start with them. With `secrets.infisical.com/auto-reload: "true"`, the Deployment restarts when a secret changes.
 
@@ -109,7 +110,7 @@ In Infisical, create a Certificate Manager project with a CA, a certificate poli
 ```bash
 kubectl create namespace infisical-pki-issuer
 kubectl label namespace infisical-pki-issuer pod-security.kubernetes.io/enforce=restricted
-helm upgrade --install infisical-pki-issuer infisical-helm-charts/infisical-pki-issuer --version 1.1.0 \
+helm upgrade --install infisical-pki-issuer infisical-helm-charts/infisical-pki-issuer --version 1.2.0 \
   --namespace infisical-pki-issuer \
   --set controllerManager.manager.image.tag=v1.1.0 \
   --set controllerManager.podSecurityContext.runAsNonRoot=true \

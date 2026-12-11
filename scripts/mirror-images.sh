@@ -5,8 +5,8 @@
 source "$(dirname "$0")/lib/common.sh"
 
 images=(
-  "docker.io/infisical/infisical:${INFISICAL_IMAGE_TAG:-v0.167.16}"
-  "docker.io/infisical/infisical-fips:${INFISICAL_IMAGE_TAG:-v0.167.16}"
+  "docker.io/infisical/infisical:${INFISICAL_IMAGE_TAG:-v0.167.24}"
+  "docker.io/infisical/infisical-fips:${INFISICAL_IMAGE_TAG:-v0.167.24}"
   "docker.io/infisical/infisical:${INFISICAL_UPGRADE_TAG}"
   "docker.io/infisical/infisical-fips:${INFISICAL_UPGRADE_TAG}"
   "docker.io/infisical/kubernetes-operator:v${CHART_OPERATOR_VERSION}"

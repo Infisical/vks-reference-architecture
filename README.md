@@ -9,11 +9,11 @@ Reference architecture: Infisical on vSphere Kubernetes Service on VMware Cloud 
 ## Versions
 Validated on VMware Cloud Foundation 9.1.1 with vSphere Kubernetes Service 3.8 and Kubernetes v1.36.4. Other VKS 3.x releases should work but have not been tested.
 
-* Infisical v0.167.16 (`infisical-standalone` Helm chart 1.12.6)
-* Infisical Secrets Operator 0.11.19 (chart)
+* Infisical v0.167.24 (`infisical-standalone` Helm chart 1.12.14)
+* Infisical Secrets Operator 0.11.22 (chart)
 * Infisical Agent Injector 0.1.13 (chart)
 * Infisical CSI provider 0.2.4 (chart; image v0.0.10), Secrets Store CSI driver 1.6.2
-* Infisical PKI Issuer 1.1.0 (chart; image v1.1.0)
+* Infisical PKI Issuer 1.2.0 (chart; image v1.1.0)
 * Envoy Gateway 1.8.6
 * Gateway API v1.5.1 and cert-manager 1.21.2 (VKS packages)
 

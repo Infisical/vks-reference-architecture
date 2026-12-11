@@ -39,7 +39,7 @@ spec:
         org.infisical.com/inject: "true"
         org.infisical.com/inject-mode: sidecar-init
         org.infisical.com/agent-config-map: checkout-agent
-        org.infisical.com/agent-image: infisical/cli:0.45.15
+        org.infisical.com/agent-image: infisical/cli:0.45.21
         org.infisical.com/agent-set-security-context: "true"
         org.infisical.com/agent-revoke-on-shutdown: "true"
     spec:

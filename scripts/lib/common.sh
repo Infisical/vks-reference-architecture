@@ -15,6 +15,11 @@ if [[ -f "${REPO_ROOT}/config.env" ]]; then
   source "${REPO_ROOT}/config.env"
 fi
 eval "$(grep -E '^[A-Z_]+=' "${REPO_ROOT}/config.env.example" | sed -E 's/^([A-Z_]+)=/: "${\1:=/; s/$/}"/')"
+# The license can come from a private file instead of the environment.
+if [[ -z "${INFISICAL_LICENSE_KEY:-}" && -n "${INFISICAL_LICENSE_KEY_FILE:-}" ]]; then
+  [[ -r "${INFISICAL_LICENSE_KEY_FILE}" ]] || { echo "INFISICAL_LICENSE_KEY_FILE ${INFISICAL_LICENSE_KEY_FILE} is not readable" >&2; exit 1; }
+  INFISICAL_LICENSE_KEY="$(tr -d '[:space:]' < "${INFISICAL_LICENSE_KEY_FILE}")"
+fi
 
 NS_INFISICAL="infisical"
 NS_DATA="infisical-data"

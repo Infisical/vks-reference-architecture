@@ -13,8 +13,12 @@ source "$(dirname "$0")/lib/common.sh"
 require kubectl helm jq openssl
 bind_state_to_cluster
 
-SC="$(storage_class_flag)"
-[[ -n "${SC}" ]] || die "no StorageClass: set STORAGE_CLASS or mark a default class on the cluster"
+if ! default_profile && [[ "${STORAGE_PROVISIONER}" == local-path ]]; then
+  SC=local-path   # installed below, before the data tier
+else
+  SC="$(storage_class_flag)"
+  [[ -n "${SC}" ]] || die "no StorageClass: set STORAGE_CLASS or mark a default class on the cluster"
+fi
 
 step "Namespaces and Pod Security levels"
 ensure_namespace "${NS_INFISICAL}" restricted
@@ -115,13 +119,33 @@ else
   info "using existing GatewayClass ${GATEWAY_CLASS}"
 fi
 state_set GATEWAY_CLASS_IN_USE "${GATEWAY_CLASS}"
+# In-cluster clients (Operator, CSI provider, PKI Issuer, Agent) reach Infisical over HTTPS
+# through the same Gateway as users, as Infisical's hardening guide describes: TLS ends at
+# the Gateway, and a NetworkPolicy admits only the Gateway to the Infisical pods. The
+# Gateway's Service gets a fixed name, so clients have a stable in-cluster address.
+internal_host="${INFISICAL_INTERNAL_URL#https://}"; internal_host="${internal_host%%/*}"
+if [[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]]; then
+  k apply -f - >/dev/null <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata: {name: infisical, namespace: ${NS_GATEWAY}}
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService: {name: ${internal_host%%.*}}
+EOF
+  infra="  infrastructure: {parametersRef: {group: gateway.envoyproxy.io, kind: EnvoyProxy, name: infisical}}"
+else
+  infra=""
+fi
 k apply -f - >/dev/null <<EOF
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata: {name: infisical-tls, namespace: ${NS_GATEWAY}}
 spec:
   secretName: infisical-tls
-  dnsNames: ["${INFISICAL_HOSTNAME}"]
+  dnsNames: ["${INFISICAL_HOSTNAME}", "${internal_host}"]
   duration: 2160h
   renewBefore: 360h
   privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Always}
@@ -132,11 +156,11 @@ kind: Gateway
 metadata: {name: infisical, namespace: ${NS_GATEWAY}}
 spec:
   gatewayClassName: ${GATEWAY_CLASS}
+${infra}
   listeners:
     - name: https
       protocol: HTTPS
       port: 443
-      hostname: ${INFISICAL_HOSTNAME}
       tls:
         mode: Terminate
         certificateRefs: [{name: infisical-tls}]
@@ -146,7 +170,89 @@ spec:
           selector: {matchLabels: {kubernetes.io/metadata.name: ${NS_INFISICAL}}}
 EOF
 k -n "${NS_GATEWAY}" wait certificate/infisical-tls --for=condition=Ready --timeout=120s >/dev/null
-info "Gateway ${NS_GATEWAY}/infisical listens on https://${INFISICAL_HOSTNAME}"
+# Post-quantum key exchange at the TLS endpoint (docs: X25519MLKEM768), TLS 1.2 minimum.
+if [[ "$(state_get INSTALLED_ENVOY_GATEWAY)" == true ]]; then
+  k apply -f - >/dev/null <<EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata: {name: infisical-tls, namespace: ${NS_GATEWAY}}
+spec:
+  targetRefs: [{group: gateway.networking.k8s.io, kind: Gateway, name: infisical}]
+  tls:
+    minVersion: "1.2"
+    ecdhCurves: [X25519MLKEM768, X25519, P-256]
+EOF
+fi
+info "Gateway ${NS_GATEWAY}/infisical listens on https://${INFISICAL_HOSTNAME} and ${INFISICAL_INTERNAL_URL}"
+# Every namespace whose pods call Infisical gets the CA that signed its certificate.
+for ns in "${NS_OPERATOR}" infisical-pki-issuer infisical-k8s-gateway; do
+  ensure_namespace "${ns}" restricted
+done
+for ns in "${NS_INFISICAL}" "${NS_GATEWAY}" "${NS_APPS}" "${NS_APPS_B}" "${NS_OPERATOR}" infisical-pki-issuer infisical-k8s-gateway kube-system; do
+  k -n "${ns}" create configmap lab-root-ca --from-file=ca.crt="${STATE_DIR}/lab-root-ca.pem" --dry-run=client -o yaml | k apply -f - >/dev/null
+done
+for ns in "${NS_OPERATOR}" "${NS_APPS}" infisical-pki-issuer; do
+  k -n "${ns}" create secret generic lab-root-ca --from-file=ca.crt="${STATE_DIR}/lab-root-ca.pem" --dry-run=client -o yaml | k apply -f - >/dev/null
+done
+
+# ---------------------------------------------------------------------------
+step "NetworkPolicies for the Infisical pods"
+# From Infisical's Kubernetes hardening guide: only the Gateway reaches the API port, and
+# egress is limited to DNS, the data stores, the Infisical Gateway, and HTTPS (license
+# server and integrations). Kubelet probes and kubectl port-forward are not affected.
+# Without a license, Kubernetes Auth reviews tokens through the Kubernetes API, which
+# Services translate to the API server's own port (6443 on VKS and kind). With a license,
+# the Infisical Gateway does the review and Infisical needs no route to the API server.
+kube_api_egress=""
+[[ -z "${INFISICAL_LICENSE_KEY:-}" ]] && kube_api_egress="    - ports: [{protocol: TCP, port: 6443}]"
+if default_profile; then
+  data_to="- podSelector: {matchLabels: {app.kubernetes.io/instance: infisical}}"
+else
+  data_to="- namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${NS_DATA}}}"
+fi
+k apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: infisical-api, namespace: ${NS_INFISICAL}}
+spec:
+  podSelector: {matchLabels: {component: infisical}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${GATEWAY_CONTROLLER_NAMESPACE}}}
+      ports: [{protocol: TCP, port: 8080}]
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        ${data_to}
+      ports: [{protocol: TCP, port: 5432}, {protocol: TCP, port: 6379}, {protocol: TCP, port: 26379}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: infisical-k8s-gateway}}
+      ports: [{protocol: TCP, port: 8443}]
+    - to:
+        - podSelector: {matchLabels: {app: audit-sink}}
+      ports: [{protocol: TCP, port: 8080}]
+    - ports: [{protocol: TCP, port: 443}]
+${kube_api_egress}
+EOF
+if default_profile; then
+  k apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: bundled-data-stores, namespace: ${NS_INFISICAL}}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/instance: infisical}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {component: infisical}}
+        - podSelector: {matchLabels: {app.kubernetes.io/instance: infisical}}
+EOF
+fi
+info "Infisical API reachable only from ${GATEWAY_CONTROLLER_NAMESPACE}; data stores only from Infisical"
 
 if default_profile; then
   info "StorageClass for the bundled PostgreSQL and Redis: ${SC}"
@@ -155,6 +261,19 @@ if default_profile; then
 fi
 
 # ---------------------------------------------------------------------------
+if [[ "${STORAGE_PROVISIONER}" == local-path ]]; then
+  step "Node-local storage (local-path provisioner ${LOCAL_PATH_VERSION})"
+  # For labs where vSphere volumes can't be provisioned. Volumes live on each node's disk,
+  # so they don't move with a pod to another node. Its helper pods use hostPath, which
+  # needs the privileged Pod Security level in its own namespace only.
+  k apply -f "https://raw.githubusercontent.com/rancher/local-path-provisioner/${LOCAL_PATH_VERSION}/deploy/local-path-storage.yaml" >/dev/null
+  k label namespace local-path-storage --overwrite pod-security.kubernetes.io/enforce=privileged >/dev/null
+  k -n local-path-storage rollout status deploy/local-path-provisioner --timeout=180s >/dev/null
+  SC=local-path
+  state_set INSTALLED_LOCAL_PATH true
+  warn "using node-local storage: persistent volumes are not vSphere volumes, and node drain (HA-04) is skipped"
+fi
+
 step "PostgreSQL (CloudNativePG, ${POSTGRES_INSTANCES} instances)"
 h repo add cnpg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
 h upgrade --install cnpg cnpg/cloudnative-pg --namespace cnpg-system --version "${CHART_CNPG_VERSION}" \
@@ -207,6 +326,28 @@ k -n "${NS_DATA}" get pods -l cnpg.io/cluster=infisical-db -L role -o wide | sed
 step "Redis with Sentinel (${REDIS_REPLICAS} nodes)"
 REDIS_PASSWORD="$(state_get_or_create REDIS_PASSWORD 'rand_hex 24')"
 printf 'redis-password=%s\n' "${REDIS_PASSWORD}" | secret_apply "${NS_DATA}" infisical-redis
+redis_tls=()
+if [[ "${REDIS_TLS}" == true ]]; then
+  # Server certificate for every Redis node and Sentinel, issued by the internal CA.
+  k apply -f - >/dev/null <<EOF
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: redis-tls, namespace: ${NS_DATA}}
+spec:
+  secretName: redis-tls
+  dnsNames:
+    - "*.redis-headless.${NS_DATA}.svc.cluster.local"
+    - "redis-headless.${NS_DATA}.svc.cluster.local"
+    - "redis.${NS_DATA}.svc.cluster.local"
+  duration: 2160h
+  renewBefore: 360h
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Always}
+  issuerRef: {name: lab-ca, kind: ClusterIssuer}
+EOF
+  k -n "${NS_DATA}" wait certificate/redis-tls --for=condition=Ready --timeout=120s >/dev/null
+  redis_tls=(--set tls.enabled=true --set tls.authClients=false --set tls.existingSecret=redis-tls
+             --set tls.certFilename=tls.crt --set tls.certKeyFilename=tls.key --set tls.certCAFilename=ca.crt)
+fi
 h upgrade --install redis oci://registry-1.docker.io/bitnamicharts/redis --version "${CHART_REDIS_VERSION}" \
   --namespace "${NS_DATA}" \
   --set global.security.allowInsecureImages=true \
@@ -217,7 +358,7 @@ h upgrade --install redis oci://registry-1.docker.io/bitnamicharts/redis --versi
   --set auth.existingSecret=infisical-redis --set auth.existingSecretPasswordKey=redis-password \
   --set replica.persistence.storageClass="${SC}" --set replica.persistence.size=2Gi \
   --set replica.podAntiAffinityPreset=hard \
-  --set networkPolicy.enabled=false \
+  --set networkPolicy.enabled=false ${redis_tls[@]+"${redis_tls[@]}"} \
   --wait --timeout 8m >/dev/null
 k -n "${NS_DATA}" get pods -l app.kubernetes.io/instance=redis -o wide | sed 's/^/    /'
 
@@ -240,25 +381,10 @@ spec:
         - podSelector: {}
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${NS_INFISICAL}}}
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: default-deny-ingress, namespace: ${NS_INFISICAL}}
-spec: {podSelector: {}, policyTypes: [Ingress]}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata: {name: allow-api-clients, namespace: ${NS_INFISICAL}}
-spec:
-  podSelector: {}
-  policyTypes: [Ingress]
-  ingress:
-    - ports: [{port: 8080, protocol: TCP}]
-      from:
-        - podSelector: {}
-        - namespaceSelector: {matchLabels: {infisical.com/client: "true"}}
-        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${GATEWAY_CONTROLLER_NAMESPACE:-envoy-gateway-system}}}
 EOF
-info "default deny in ${NS_INFISICAL} and ${NS_DATA}; Infisical API open only to namespaces labeled infisical.com/client=true"
+# The Infisical namespace's policy (infisical-api, above) admits only the Gateway; remove the
+# broader policy earlier versions of this kit created.
+k -n "${NS_INFISICAL}" delete networkpolicy allow-api-clients default-deny-ingress --ignore-not-found >/dev/null
+info "default deny in ${NS_DATA}; only Infisical and the CloudNativePG operator reach the data stores"
 
 step "Platform ready"

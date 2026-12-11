@@ -65,6 +65,42 @@ for pair in "${NS_APPS}:payments-app" "${NS_APPS_B}:checkout-app" "${NS_APPS}:pa
   k -n "${ns}" create serviceaccount "${sa}" --dry-run=client -o yaml | k apply -f - >/dev/null
   info "${ns}/${sa} (no cluster-level permissions)"
 done
+if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
+  # Infisical's Kubernetes Auth docs, "Gateway as Reviewer": an Infisical Gateway in the
+  # cluster reviews workload tokens with its own service account (system:auth-delegator).
+  # The instance never calls the Kubernetes API itself, so ALLOW_INTERNAL_IP_CONNECTIONS stays
+  # off, and no long-lived reviewer token exists. The Gateway is an Enterprise feature.
+  REVIEW_MODE=gateway
+  GW_NS=infisical-k8s-gateway
+  GW_NAME=vks-token-reviewer
+  ensure_namespace "${GW_NS}" restricted
+  GATEWAY_ID="$(once INFISICAL_GATEWAY_ID .id POST /api/v3/gateways "$(jq -cn --arg n "${GW_NAME}" '{name:$n, authMethod:{method:"token"}}')")"
+  if ! h status infisical-gateway -n "${GW_NS}" >/dev/null 2>&1; then
+    # One-time enrollment token (1 hour); the Gateway stores its own credentials afterwards.
+    api POST "/api/v3/gateways/${GATEWAY_ID}/token-auth/generate-enrollment-token" '{}' | jq -r '"enrollment-token=" + .token' \
+      | secret_apply "${GW_NS}" gateway-enrollment-token
+  fi
+  h upgrade --install infisical-gateway infisical-helm-charts/infisical-gateway --version "${CHART_INFISICAL_GATEWAY_VERSION}" \
+    --namespace "${GW_NS}" \
+    --set image.repository="$(image_repo docker.io/infisical/cli)" --set image.tag="${INFISICAL_CLI_TAG}" \
+    --set gateway.name="${GW_NAME}" --set gateway.domain="${INFISICAL_INTERNAL_URL}" \
+    --set gateway.enrollment.method=token --set gateway.enrollment.token.existingSecretRef=gateway-enrollment-token \
+    --set gateway.listenAddress="infisical-gateway.${GW_NS}.svc.cluster.local:8443" \
+    --set persistence.enabled=false \
+    --set 'extraEnv[0].name=SSL_CERT_FILE' --set 'extraEnv[0].value=/etc/infisical/ca/ca.crt' \
+    --set 'extraVolumes[0].name=lab-root-ca' --set 'extraVolumes[0].configMap.name=lab-root-ca' \
+    --set 'extraVolumeMounts[0].name=lab-root-ca' --set 'extraVolumeMounts[0].mountPath=/etc/infisical/ca' --set 'extraVolumeMounts[0].readOnly=true' \
+    --set podSecurityContext.seccompProfile.type=RuntimeDefault \
+    --set securityContext.allowPrivilegeEscalation=false --set 'securityContext.capabilities.drop={ALL}' \
+    --set securityContext.seccompProfile.type=RuntimeDefault \
+    --wait --timeout 5m >/dev/null
+  gw_ok() { [[ "$(api GET "/api/v3/gateways/${GATEWAY_ID}" | jq -r '.heartbeat // .lastHealthCheckStatus // empty')" != "" ]]; }
+  wait_until 120 gw_ok || warn "the Infisical Gateway has not reported a heartbeat yet"
+  info "Infisical Gateway ${GW_NAME} (${GATEWAY_ID}) reviews Kubernetes tokens; ALLOW_INTERNAL_IP_CONNECTIONS is off"
+else
+  # Without a license, Kubernetes Auth uses the API reviewer: one reviewer account calls
+  # TokenReview for every identity, and the instance needs ALLOW_INTERNAL_IP_CONNECTIONS.
+  REVIEW_MODE=api
 # One reviewer account calls TokenReview for every identity. Workload tokens can then be
 # audience-bound to Infisical, which they cannot be when each workload reviews its own token.
 k -n "${NS_INFISICAL}" create serviceaccount infisical-token-reviewer --dry-run=client -o yaml | k apply -f - >/dev/null
@@ -84,6 +120,7 @@ has_reviewer_token() { [[ -n "$(reviewer_token)" ]]; }
 wait_until 30 has_reviewer_token || die "reviewer token was not issued"
 REVIEWER_JWT="$(reviewer_token | base64 -d)"; export REVIEWER_JWT
 info "token reviewer ${NS_INFISICAL}/infisical-token-reviewer bound to system:auth-delegator"
+fi
 
 # ---------------------------------------------------------------------------
 step "Machine identities with Kubernetes Auth"
@@ -94,14 +131,21 @@ make_identity() {
   local iid; iid="$(once "IDENTITY_${key}" .identity.id POST /api/v1/identities \
     "$(jq -cn --arg n "${name}" --arg o "${ORG_ID}" '{name:$n, organizationId:$o, role:"no-access"}')")"
   local current; current="$(state_get "K8SAUTH_${key}")"
-  if [[ "${current}" != "reviewer;aud=${audience}" ]]; then
+  if [[ "${current}" != "${REVIEW_MODE};aud=${audience}" ]]; then
     local method=POST; [[ -n "${current}" ]] && method=PATCH
-    api "${method}" "/api/v1/auth/kubernetes-auth/identities/${iid}" "$(jq -cn \
-      --arg host "${K8S_HOST}" --arg ca "${K8S_CA}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
-      '{kubernetesHost:$host, caCert:$ca, verifyTlsCertificate:true, tokenReviewMode:"api", tokenReviewerJwt:env.REVIEWER_JWT,
-        allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
-        accessTokenTTL:3600, accessTokenMaxTTL:86400}')" >/dev/null
-    state_set "K8SAUTH_${key}" "reviewer;aud=${audience}"
+    local body
+    if [[ "${REVIEW_MODE}" == gateway ]]; then
+      body="$(jq -cn --arg gw "${GATEWAY_ID}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
+        '{tokenReviewMode:"gateway", gatewayId:$gw, allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
+          accessTokenTTL:3600, accessTokenMaxTTL:86400}')"
+    else
+      body="$(jq -cn --arg host "${K8S_HOST}" --arg ca "${K8S_CA}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
+        '{kubernetesHost:$host, caCert:$ca, verifyTlsCertificate:true, tokenReviewMode:"api", tokenReviewerJwt:env.REVIEWER_JWT,
+          allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
+          accessTokenTTL:3600, accessTokenMaxTTL:86400}')"
+    fi
+    api "${method}" "/api/v1/auth/kubernetes-auth/identities/${iid}" "${body}" >/dev/null
+    state_set "K8SAUTH_${key}" "${REVIEW_MODE};aud=${audience}"
   fi
   if [[ -n "${project}" && -z "$(state_get "MEMBERSHIP_${key}")" ]]; then
     api POST "/api/v1/projects/${project}/memberships/identities/${iid}" \
