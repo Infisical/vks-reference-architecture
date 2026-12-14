@@ -213,8 +213,15 @@ if k -n "${NS_APPS_B}" rollout status deploy/checkout-web --timeout=180s >/dev/n
 else
   # The agent has no setting for a CA bundle; it trusts the CAs in its image. With a
   # certificate from a private CA (as in the validation lab), it cannot verify Infisical.
-  newest="$(k -n "${NS_APPS_B}" get pods -l app=checkout-web --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}')"
-  if k -n "${NS_APPS_B}" logs "${newest}" -c infisical-agent-init 2>/dev/null | grep -q 'x509: certificate signed by unknown authority'; then
+  # Read every checkout-web pod's agent containers: during a rollout the newest pod may
+  # not have run its agent yet.
+  untrusted=""
+  for p in $(k -n "${NS_APPS_B}" get pods -l app=checkout-web -o jsonpath='{.items[*].metadata.name}'); do
+    for c in infisical-agent-init infisical-agent; do
+      k -n "${NS_APPS_B}" logs "${p}" -c "${c}" 2>/dev/null | grep -q 'x509: certificate signed by unknown' && untrusted=1
+    done
+  done
+  if [[ -n "${untrusted}" ]]; then
     state_set INJECTOR_UNTRUSTED_CA true
     for t in INJ-01 INJ-02; do
       record "${t}" SKIP "not run here: Infisical's certificate is from a private CA, which the agent image does not trust"
