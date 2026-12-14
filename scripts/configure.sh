@@ -74,7 +74,20 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
   GW_NS=infisical-k8s-gateway
   GW_NAME=vks-token-reviewer
   ensure_namespace "${GW_NS}" restricted
-  GATEWAY_ID="$(once INFISICAL_GATEWAY_ID .id POST /api/v3/gateways "$(jq -cn --arg n "${GW_NAME}" '{name:$n, authMethod:{method:"token"}}')")"
+  GATEWAY_ID="$(state_get INFISICAL_GATEWAY_ID)"
+  if [[ -z "${GATEWAY_ID}" ]]; then
+    # With read replicas (production profile), Infisical can create the Gateway and then
+    # fail its own read-back ("Auth method missing after create") because the replica
+    # has not caught up. The Gateway exists then, so look it up by name.
+    GATEWAY_ID="$(api POST /api/v3/gateways "$(jq -cn --arg n "${GW_NAME}" '{name:$n, authMethod:{method:"token"}}')" 2>/dev/null \
+      | jq -r '.id // empty' || true)"
+    if [[ -z "${GATEWAY_ID}" ]]; then
+      sleep 3
+      GATEWAY_ID="$(api GET /api/v2/gateways | jq -r --arg n "${GW_NAME}" '.[] | select(.name == $n) | .id' | head -1)"
+    fi
+    [[ -n "${GATEWAY_ID}" ]] || die "could not create the Infisical Gateway ${GW_NAME}"
+    state_set INFISICAL_GATEWAY_ID "${GATEWAY_ID}"
+  fi
   if ! h status infisical-gateway -n "${GW_NS}" >/dev/null 2>&1; then
     # One-time enrollment token (1 hour); the Gateway stores its own credentials afterwards.
     api POST "/api/v3/gateways/${GATEWAY_ID}/token-auth/generate-enrollment-token" '{}' | jq -r '"enrollment-token=" + .token' \
