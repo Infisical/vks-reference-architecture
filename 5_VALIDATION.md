@@ -91,7 +91,7 @@ Validated on December 13, 2026 in the Broadcom VKS validation lab with an Enterp
 | Infisical | `infisical-standalone` chart 1.12.14, Infisical v0.167.24, upgraded to v0.167.25 by UPG-01 |
 | Token review | Infisical Gateway (chart 1.6.1); `ALLOW_INTERNAL_IP_CONNECTIONS=false` |
 | Integrations | Secrets Operator 0.11.22, Agent Injector 0.1.13, CSI provider 0.2.4 with Secrets Store CSI driver 1.6.2, PKI Issuer 1.2.0 |
-| Option B data tier | CloudNativePG (chart 0.30.0) with PostgreSQL 17.12, 3 instances; Redis 8.2.1 with Sentinel, 3 nodes (Bitnami chart 28.3.20) |
+| Option B data tier | CloudNativePG 1.31.0 (chart 0.30.0) with PostgreSQL 17.12, 3 instances; Redis 8.2.1 with Sentinel, 3 nodes (Bitnami chart 28.3.20) |
 
 ### Outcome
 

@@ -42,10 +42,10 @@ spec:
       - name: storageClass
         value: <storage-class>
     controlPlane:
-      replicas: 3
+      replicas: 3        # recommended; the validation cluster used 1 (best-effort-medium)
       metadata:
         annotations:
-          run.tanzu.vmware.com/resolve-os-image: os-name=ubuntu,os-version=24.04
+          run.tanzu.vmware.com/resolve-os-image: os-name=photon   # validated on Photon OS 5
     workers:
       machineDeployments:
         - class: node-pool
@@ -53,4 +53,4 @@ spec:
           replicas: 3
           metadata:
             annotations:
-              run.tanzu.vmware.com/resolve-os-image: os-name=ubuntu,os-version=24.04
+              run.tanzu.vmware.com/resolve-os-image: os-name=photon
