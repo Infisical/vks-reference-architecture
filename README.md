@@ -11,7 +11,7 @@ Reference architecture: Infisical on vSphere Kubernetes Service on VMware Cloud 
 * **Infisical** runs in a VKS workload cluster as three replicas, one per worker node, installed with the `infisical-standalone` Helm chart. Option A uses the chart's PostgreSQL and Redis; Option B uses CloudNativePG (3 instances, verified TLS, read replicas) and Redis with Sentinel (3 nodes).
 * **Ingress:** the VKS Contour add-on. Envoy ends TLS with a certificate from the VKS cert-manager add-on and is exposed through a `LoadBalancer` Service. NetworkPolicies admit only Envoy to the Infisical API and only Infisical to its data stores.
 * **Machine identity:** workloads authenticate with Kubernetes Auth, using their own short-lived service account tokens. With an Enterprise license, an Infisical Gateway in the cluster reviews the tokens, so Infisical never connects to the Kubernetes API.
-* **Delivery to workloads:** the Infisical Secrets Operator (Kubernetes Secrets), the Agent Injector (rendered files), the Secrets Store CSI provider (mounted files), and the Infisical PKI Issuer for cert-manager (X.509 certificates from Infisical's private CA).
+* **Delivery to workloads:** the Infisical Secrets Operator (Kubernetes Secrets), the Agent Injector (rendered files), the Secrets Store CSI provider (mounted files), and the Infisical PKI Issuer for cert-manager (X.509 certificates from Infisical's private CA). Clusters that already run the External Secrets Operator can use its Infisical provider instead of the Infisical Secrets Operator.
 * Every namespace the guide creates enforces the `restricted` Pod Security level, except the Agent Injector controller's, which needs `baseline`.
 
 ## Prerequisites
@@ -70,6 +70,7 @@ Validated on VMware Cloud Foundation 9.1.1 with vSphere Kubernetes Service 3.8 a
 | `manifests/agent-injector-example.yaml` | Agent configuration and an example injected Deployment |
 | `manifests/csi-secret-provider-class.yaml` | CSI SecretProviderClass and an example Deployment |
 | `manifests/pki-issuer.yaml` | cert-manager approver RBAC, Infisical Issuer, and an example Certificate |
+| `manifests/eso-infisical-example.yaml` | External Secrets Operator SecretStore and ExternalSecret for Infisical |
 
 ## Automated deployment and validation
 

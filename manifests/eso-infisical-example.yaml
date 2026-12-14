@@ -1,0 +1,42 @@
+# External Secrets Operator with Infisical's provider: an alternative to the Infisical
+# Secrets Operator for clusters that already run ESO. An example to adapt; the automated
+# validation in this repository does not apply it.
+# Field names follow ESO's Infisical provider documentation:
+#   https://external-secrets.io/latest/provider/infisical/
+# Prerequisites: ESO installed; Secret infisical-ca with key ca.crt in this namespace;
+# a machine identity with Kubernetes Auth that allows ESO's controller service account
+# (ESO presents the token mounted in its own pod), its ID in the Secret referenced below.
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: infisical
+  namespace: team-payments
+spec:
+  provider:
+    infisical:
+      hostAPI: https://envoy.tanzu-system-ingress.svc.cluster.local   # without /api
+      caProvider:
+        type: Secret
+        name: infisical-ca
+        key: ca.crt
+      auth:
+        kubernetesAuthCredentials:
+          identityId:
+            name: infisical-identity-eso
+            key: identityId
+      secretsScope:
+        projectSlug: payments
+        environmentSlug: prod
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: payments-api
+  namespace: team-payments
+spec:
+  refreshInterval: 60s
+  secretStoreRef: {kind: SecretStore, name: infisical}
+  target: {name: payments-api-env-eso, creationPolicy: Owner}
+  dataFrom:
+    - find:
+        name: {regexp: ".*"}

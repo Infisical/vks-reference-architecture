@@ -2,7 +2,7 @@
 
 Connect workloads on the VKS cluster to Infisical. Each workload authenticates with **Kubernetes Auth**: it presents its short-lived service account token, and the token is checked with the Kubernetes TokenReview API. Workloads hold no Infisical client secrets. Every client reaches Infisical over HTTPS through Contour's Envoy at `https://envoy.tanzu-system-ingress.svc.cluster.local`, the in-cluster name on Infisical's certificate, and verifies it against the CA in Secret `infisical-ca` ([Step 3](3A_INFISICAL_HELM.md)).
 
-The Secrets Operator writes secrets into Kubernetes Secrets by design. Choose the Agent Injector or the CSI provider when secrets must not be stored in etcd.
+The Secrets Operator writes secrets into Kubernetes Secrets by design. Choose the Agent Injector or the CSI provider when secrets must not be stored in etcd. Teams that already run the External Secrets Operator can use its Infisical provider instead of the Infisical Secrets Operator (step 7).
 
 | Integration | Delivers secrets as | Pod Security level |
 |---|---|---|
@@ -10,6 +10,7 @@ The Secrets Operator writes secrets into Kubernetes Secrets by design. Choose th
 | Agent Injector | Files rendered by an agent sidecar; no Kubernetes Secret | Workloads: `restricted`. Injector controller: `baseline` |
 | Secrets Store CSI provider | Files mounted from a CSI volume, updated in place | Workloads: `restricted`. Driver and provider: `kube-system` |
 | PKI Issuer for cert-manager | X.509 certificates from Infisical's private CA | `restricted` |
+| External Secrets Operator (ESO) | A Kubernetes Secret, through ESO's Infisical provider | ESO's own requirements |
 
 `make configure` and `make integrations` perform every step on this page, including the Infisical projects, identities, and CA. The manual steps follow.
 
@@ -146,5 +147,9 @@ sed -e "s/<cert-manager-namespace>/${CM_NS}/" -e "s/name: cert-manager, namespac
 The chart's image tag defaults to `latest` and its pod has no seccomp profile. The settings above pin the image and let the controller run under `restricted`. The VKS cert-manager add-on can use a different namespace and service account name than upstream cert-manager, so the commands read both from the cluster.
 
 Expected: `kubectl -n team-payments get certificate payments-api-tls` reports `Ready`, and the certificate in Secret `payments-api-tls` is issued by Infisical's issuing CA.
+
+### 7. External Secrets Operator
+
+The External Secrets Operator has an [Infisical provider](https://external-secrets.io/latest/provider/infisical/). It delivers secrets the same way as the Infisical Secrets Operator, as a Kubernetes Secret, and suits clusters that already run ESO for other secret stores. The provider supports Kubernetes Auth (`kubernetesAuthCredentials`), a self-hosted address (`hostAPI`), and a CA for Infisical's certificate (`caProvider`), so it works with the HTTPS setup above. ESO reads the service account token mounted in its own controller pod, so the Kubernetes Auth identity it uses allows ESO's service account (for example `external-secrets` in the `external-secrets` namespace) with no audience, not the workload's. Give that identity the Viewer role only on the projects ESO syncs. `manifests/eso-infisical-example.yaml` is an example SecretStore and ExternalSecret.
 
 Continue with [Step 5. Validation](5_VALIDATION.md).
