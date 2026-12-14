@@ -1,6 +1,7 @@
 # Infisical PKI Issuer for cert-manager: issues workload certificates from Infisical's
 # private CA. Prerequisites: cert-manager, the infisical-pki-issuer chart, a PKI
-# Application with an API-enrollment Certificate Profile, and Secret infisical-identity-payments-cert-issuer.
+# Application with an API-enrollment Certificate Profile, Secret infisical-identity-payments-cert-issuer,
+# and Secret infisical-ca with key ca.crt (the CA that issued Infisical's certificate).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -27,7 +28,9 @@ metadata:
   name: infisical
   namespace: team-payments
 spec:
-  url: http://infisical-infisical-standalone-infisical.infisical.svc.cluster.local:8080
+  url: https://envoy.tanzu-system-ingress.svc.cluster.local
+  tls:
+    caCertificate: {name: infisical-ca, namespace: team-payments, key: ca.crt}
   application: payments-services
   profile: internal-tls
   authentication:

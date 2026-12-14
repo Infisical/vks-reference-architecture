@@ -2,7 +2,7 @@
 
 This repository contains the manifests, Helm values, and scripts used to deploy and validate **Infisical on vSphere Kubernetes Service (VKS)** on VMware Cloud Foundation.
 
-Infisical is a platform for secrets management, certificate management (private PKI), and machine identity. This validation covers a self-hosted Infisical deployment installed with Helm and served over HTTPS through Gateway API, workloads consuming secrets through the Infisical Secrets Operator, Agent Injector, and Secrets Store CSI provider, and certificates issued to workloads through cert-manager and the Infisical PKI Issuer.
+Infisical is a platform for secrets management, certificate management (private PKI), and machine identity. This validation covers a self-hosted Infisical deployment installed with Helm and served over HTTPS through the VKS Contour add-on, workloads consuming secrets through the Infisical Secrets Operator, Agent Injector, and Secrets Store CSI provider, and certificates issued to workloads through cert-manager and the Infisical PKI Issuer.
 
 Reference architecture: Infisical on vSphere Kubernetes Service on VMware Cloud Foundation (link to be added when published on vmware.com/docs).
 
@@ -14,8 +14,8 @@ Validated on VMware Cloud Foundation 9.1.1 with vSphere Kubernetes Service 3.8 a
 * Infisical Agent Injector 0.1.13 (chart)
 * Infisical CSI provider 0.2.4 (chart; image v0.0.10), Secrets Store CSI driver 1.6.2
 * Infisical PKI Issuer 1.2.0 (chart; image v1.1.0)
-* Envoy Gateway 1.8.6
-* Gateway API v1.5.1 and cert-manager 1.21.2 (VKS packages)
+* Infisical Gateway 1.6.1 (chart), the Kubernetes Auth token reviewer with an Enterprise license
+* Contour 1.33.7 and cert-manager 1.21.2 (VKS add-ons)
 
 ## References
 * [vSphere Supervisor Platform](https://techdocs.broadcom.com/us/en/vmware-cis/vcf/vcf-9-0-and-later/9-0/vsphere-supervisor-installation-and-configuration.html)
@@ -46,9 +46,10 @@ Validated on VMware Cloud Foundation 9.1.1 with vSphere Kubernetes Service 3.8 a
 | `manifests/infisical-namespace.yaml` | Infisical namespace with its Pod Security labels |
 | `manifests/tenants.yaml` | Example tenant namespaces and workload service accounts |
 | `manifests/infisical-values.yaml` | Helm values for `infisical-standalone` |
-| `manifests/infisical-gateway.yaml` | HTTPS Gateway, certificate, route, and PodDisruptionBudget for Infisical |
+| `manifests/infisical-ingress.yaml` | Certificate, Contour Ingress, and PodDisruptionBudget for Infisical |
+| `manifests/infisical-network-policy.yaml` | NetworkPolicies: only Envoy reaches Infisical, only Infisical reaches its data stores |
 | `manifests/infisical-probes-patch.yaml` | Startup and liveness probes and a preStop delay for the Infisical Deployment |
-| `manifests/kubernetes-auth-reviewer.yaml` | Token reviewer for Infisical Kubernetes Auth |
+| `manifests/kubernetes-auth-reviewer.yaml` | API token reviewer for Kubernetes Auth (without an Enterprise license) |
 | `manifests/operator-static-secret.yaml` | Secrets Operator sync and an example Deployment |
 | `manifests/agent-injector-example.yaml` | Agent configuration and an example injected Deployment |
 | `manifests/csi-secret-provider-class.yaml` | CSI SecretProviderClass and an example Deployment |

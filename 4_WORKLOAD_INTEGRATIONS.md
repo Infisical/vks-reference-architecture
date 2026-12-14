@@ -1,6 +1,6 @@
 # Workload Integrations
 
-Connect workloads on the VKS cluster to Infisical. Each workload authenticates with **Kubernetes Auth**: it presents its short-lived service account token, and Infisical validates the token with the Kubernetes TokenReview API. Workloads hold no Infisical client secrets. The one long-lived credential is the token reviewer's token, which Infisical stores; rotate it by recreating its Secret and updating the identities.
+Connect workloads on the VKS cluster to Infisical. Each workload authenticates with **Kubernetes Auth**: it presents its short-lived service account token, and the token is checked with the Kubernetes TokenReview API. Workloads hold no Infisical client secrets. Every client reaches Infisical over HTTPS through Contour's Envoy at `https://envoy.tanzu-system-ingress.svc.cluster.local`, the in-cluster name on Infisical's certificate, and verifies it against the CA in Secret `infisical-ca` ([Step 3](3A_INFISICAL_HELM.md)).
 
 The Secrets Operator writes secrets into Kubernetes Secrets by design. Choose the Agent Injector or the CSI provider when secrets must not be stored in etcd.
 
@@ -31,26 +31,45 @@ The examples use the tenant namespaces and service accounts from `manifests/tena
 
 In Infisical, create two projects, `payments` and `checkout`, each with a `prod` environment. In each, add `API_KEY` at `/` and `DB_USER` and `DB_PASSWORD` in a `/database` folder.
 
-### 2. Token reviewer for Kubernetes Auth
+### 2. Token review for Kubernetes Auth
+
+**With an Enterprise license (validated): the Infisical Gateway reviews tokens.** An Infisical Gateway in the cluster calls TokenReview with its own service account, so Infisical never connects to the Kubernetes API and `ALLOW_INTERNAL_IP_CONNECTIONS` stays off, and no long-lived reviewer token exists. In Infisical, create a Gateway with token enrollment (**Organization Settings > Gateways**), then generate its enrollment token and install it:
+
+```bash
+kubectl create namespace infisical-k8s-gateway
+kubectl label namespace infisical-k8s-gateway pod-security.kubernetes.io/enforce=restricted
+kubectl -n infisical-k8s-gateway create secret generic gateway-enrollment-token --from-literal=enrollment-token=<enrollment-token>
+kubectl -n infisical-k8s-gateway create configmap infisical-ca --from-file=ca.crt
+helm upgrade --install infisical-gateway infisical-helm-charts/infisical-gateway --version 1.6.1 \
+  --namespace infisical-k8s-gateway \
+  --set gateway.name=vks-token-reviewer --set gateway.domain=https://envoy.tanzu-system-ingress.svc.cluster.local \
+  --set gateway.enrollment.method=token --set gateway.enrollment.token.existingSecretRef=gateway-enrollment-token \
+  --set gateway.listenAddress=infisical-gateway.infisical-k8s-gateway.svc.cluster.local:8443 \
+  --set persistence.enabled=true --set persistence.size=1Gi \
+  --set 'extraEnv[0].name=SSL_CERT_FILE' --set 'extraEnv[0].value=/etc/infisical/ca/ca.crt' \
+  --set 'extraVolumes[0].name=infisical-ca' --set 'extraVolumes[0].configMap.name=infisical-ca' \
+  --set 'extraVolumeMounts[0].name=infisical-ca' --set 'extraVolumeMounts[0].mountPath=/etc/infisical/ca' \
+  --set podSecurityContext.seccompProfile.type=RuntimeDefault --set securityContext.allowPrivilegeEscalation=false \
+  --set 'securityContext.capabilities.drop={ALL}' --set securityContext.seccompProfile.type=RuntimeDefault
+```
+
+The Gateway keeps its enrollment state on a 1 Gi volume. In Infisical, create a machine identity for each workload service account (`payments-app`, `checkout-app`, `payments-cert-issuer`) and add **Kubernetes Auth** with **Gateway** as the token reviewer, the Gateway above, and:
+
+| Field | Value |
+|---|---|
+| Allowed Service Account Names / Namespaces | The workload's service account and namespace, for example `payments-app` / `team-payments` |
+| Allowed Audience | `infisical` for the Operator, CSI provider, and PKI Issuer. Leave it empty for identities used through the Agent Injector, which presents the pod's default token. |
+
+**Without a license: the API reviewer.** Infisical calls TokenReview itself with a reviewer service account's token:
 
 ```bash
 kubectl apply -f manifests/kubernetes-auth-reviewer.yaml
 kubectl -n infisical get secret infisical-token-reviewer -o jsonpath='{.data.token}' | base64 -d
 ```
 
-In Infisical, create a machine identity for each workload service account (`payments-app`, `checkout-app`, `payments-cert-issuer`) and add **Kubernetes Auth** with:
+Add **Kubernetes Auth** to each identity with Kubernetes Host URL `https://kubernetes.default.svc.cluster.local`, the token above as Token Reviewer JWT, the CA from `kubectl -n default get cm kube-root-ca.crt -o jsonpath='{.data.ca\.crt}'`, and the service account, namespace, and audience values in the table. This mode needs `ALLOW_INTERNAL_IP_CONNECTIONS=true` in `infisical-secrets`, because `kubernetes.default.svc` is a private address, and egress to the API server's port in `manifests/infisical-network-policy.yaml`. The reviewer token is long-lived; rotate it by recreating its Secret and updating the identities.
 
-| Field | Value |
-|---|---|
-| Kubernetes Host URL | `https://kubernetes.default.svc.cluster.local` |
-| Token Reviewer JWT | The token from the command above |
-| CA Certificate | `kubectl -n default get cm kube-root-ca.crt -o jsonpath='{.data.ca\.crt}'` |
-| Allowed Service Account Names / Namespaces | The workload's service account and namespace, for example `payments-app` / `team-payments` |
-| Allowed Audience | `infisical` for the Operator, CSI provider, and PKI Issuer. Leave it empty for identities used through the Agent Injector, which presents the pod's default token. |
-
-A single reviewer account calls TokenReview for every identity. Workload service accounts need no cluster roles, and their tokens can be bound to the `infisical` audience.
-
-Kubernetes Auth needs `ALLOW_INTERNAL_IP_CONNECTIONS=true` in `infisical-secrets` (Step 3), because `kubernetes.default.svc` is a private address.
+Workload service accounts need no cluster roles in either mode, and their tokens can be bound to the `infisical` audience.
 
 Grant `payments-app` and `checkout-app` the **Viewer** role on their team's project only. Store the identity IDs in Secrets that the manifests reference:
 
@@ -65,7 +84,8 @@ kubectl -n team-payments create secret generic infisical-identity-payments-cert-
 kubectl create namespace infisical-operator
 kubectl label namespace infisical-operator pod-security.kubernetes.io/enforce=restricted
 helm upgrade --install infisical-operator infisical-helm-charts/secrets-operator --version 0.11.22 \
-  --namespace infisical-operator --set namespaceIsolation=true \
+  --namespace infisical-operator --set hostAPI=https://envoy.tanzu-system-ingress.svc.cluster.local/api \
+  --set namespaceIsolation=true \
   --set "scopedNamespaces={team-payments}" --set scopedRBAC=true
 kubectl apply -f manifests/operator-static-secret.yaml
 ```
@@ -100,6 +120,8 @@ helm upgrade --install infisical-csi-provider infisical-helm-charts/infisical-cs
 sed -e "s/<identity-id>/<payments-app-identity-id>/" -e "s/<project-id>/<payments-project-id>/" \
   manifests/csi-secret-provider-class.yaml | kubectl apply -f -
 ```
+
+Before applying, replace the `caCertificate` placeholder in the SecretProviderClass with your CA certificate.
 
 Expected: `/mnt/secrets/api-key` and `/mnt/secrets/db-password` in the `payments-worker` pod contain the secrets' current values. When a secret changes, the file updates in place on the driver's next remount, no sooner than `rotationPollInterval`.
 

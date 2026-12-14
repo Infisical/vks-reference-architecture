@@ -9,7 +9,7 @@ metadata:
 data:
   config.yaml: |
     infisical:
-      address: "http://infisical-infisical-standalone-infisical.infisical.svc.cluster.local:8080"
+      address: "https://envoy.tanzu-system-ingress.svc.cluster.local"
       auth:
         type: kubernetes
         config:
