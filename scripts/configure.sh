@@ -173,8 +173,16 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
   ISSUING_CA="$(once PKI_INT_CA .id POST /api/v1/cert-manager/ca/internal "$(jq -cn --arg p "${PKI_PROJECT}" \
     '{projectId:$p, name:"vks-lab-workloads", status:"active", configuration:{type:"intermediate", keyAlgorithm:"EC_prime256v1", commonName:"VKS Lab Workload Issuing CA", organization:"VKS Validation"}}')")"
   if [[ -z "$(state_get PKI_INT_SIGNED)" ]]; then
+    # The intermediate cannot start before the root. Take the root's start time from its
+    # certificate, so a client clock behind the server's does not matter.
+    nb="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    root_nb="$(api GET "/api/v1/cert-manager/ca/internal/${ROOT_CA}/certificate" | jq -r .certificate \
+      | openssl x509 -noout -startdate 2>/dev/null | cut -d= -f2 | tr -s ' ' \
+      | jq -Rr 'strptime("%b %d %H:%M:%S %Y GMT") | mktime | todate' 2>/dev/null || true)"
+    if [[ -z "${root_nb}" ]]; then sleep 5; nb="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    elif [[ "${root_nb}" > "${nb}" ]]; then nb="${root_nb}"; fi
     api POST "/api/v1/cert-manager/ca/internal/${ISSUING_CA}/certificate" "$(jq -cn --arg parent "${ROOT_CA}" \
-      --arg nb "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg na "$(not_after 5y)" \
+      --arg nb "${nb}" --arg na "$(not_after 5y)" \
       '{parentCaId:$parent, notBefore:$nb, notAfter:$na, maxPathLength:0}')" | jq -r .certificateChain > "${STATE_DIR}/infisical-pki-chain.pem"
     state_set PKI_INT_SIGNED "done"
   fi
