@@ -233,9 +233,18 @@ if want ISO; then
       mounts=",\"volumeMounts\":[{\"name\":\"ca\",\"mountPath\":\"/ca\",\"readOnly\":true}]"
       ca_args="\"--cacert\",\"/ca/ca.crt\","
     fi
-    local out
-    out="$(k -n "${ns}" run "net-probe-$RANDOM" --rm -i --restart=Never --quiet --image="${CURL_IMAGE}" --pod-running-timeout=90s \
-      --overrides="{\"spec\":{\"securityContext\":${POD_SC}${vols},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[${ca_args}\"-s\",\"-o\",\"/dev/null\",\"-w\",\"probe:%{http_code}\",\"--max-time\",\"5\",\"${url}/api/status\"],\"securityContext\":${CTR_SC}${mounts}}]}}" 2>/dev/null || true)"
+    # Create, wait, read logs: `kubectl run -i` can miss the output of a pod that exits
+    # before kubectl attaches.
+    local out="" name="net-probe-${RANDOM}" phase="" i
+    k -n "${ns}" run "${name}" --restart=Never --image="${CURL_IMAGE}" \
+      --overrides="{\"spec\":{\"securityContext\":${POD_SC}${vols},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[${ca_args}\"-s\",\"-o\",\"/dev/null\",\"-w\",\"probe:%{http_code}\",\"--max-time\",\"5\",\"${url}/api/status\"],\"securityContext\":${CTR_SC}${mounts}}]}}" >/dev/null 2>&1 || true
+    for i in $(seq 1 60); do
+      phase="$(k -n "${ns}" get pod "${name}" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+      [[ "${phase}" == Succeeded || "${phase}" == Failed ]] && break
+      sleep 2
+    done
+    out="$(k -n "${ns}" logs "${name}" 2>/dev/null || true)"
+    k -n "${ns}" delete pod "${name}" --wait=false >/dev/null 2>&1 || true
     [[ "${out}" == *probe:* ]] && echo "${out##*probe:}" | cut -c1-3 || echo noprobe
   }
   direct="http://infisical-infisical-standalone-infisical.${NS_INFISICAL}.svc.cluster.local:8080"
