@@ -218,7 +218,9 @@ else
   untrusted=""
   for p in $(k -n "${NS_APPS_B}" get pods -l app=checkout-web -o jsonpath='{.items[*].metadata.name}'); do
     for c in infisical-agent-init infisical-agent; do
-      k -n "${NS_APPS_B}" logs "${p}" -c "${c}" 2>/dev/null | grep -q 'x509: certificate signed by unknown' && untrusted=1
+      # Capture first: grep -q closes the pipe early, and with pipefail that reads as no match.
+      logs="$(k -n "${NS_APPS_B}" logs "${p}" -c "${c}" 2>/dev/null || true)"
+      [[ "${logs}" == *"x509: certificate signed by unknown"* ]] && untrusted=1
     done
   done
   if [[ -n "${untrusted}" ]]; then
