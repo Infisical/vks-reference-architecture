@@ -88,10 +88,17 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
     [[ -n "${GATEWAY_ID}" ]] || die "could not create the Infisical Gateway ${GW_NAME}"
     state_set INFISICAL_GATEWAY_ID "${GATEWAY_ID}"
   fi
-  if ! h status infisical-gateway -n "${GW_NS}" >/dev/null 2>&1; then
-    # One-time enrollment token (1 hour); the Gateway stores its own credentials afterwards.
+  # Direct-listen gateways report directHeartbeat; relay gateways report heartbeat. A
+  # heartbeat means the Gateway has enrolled.
+  gw_ok() { [[ -n "$(api GET "/api/v3/gateways/${GATEWAY_ID}" | jq -r '.directHeartbeat // .heartbeat // empty')" ]]; }
+  # Issue a new one-time enrollment token (valid 1 hour) whenever the Gateway has not
+  # enrolled, including after an earlier run installed it and its token expired. Once
+  # enrolled, the Gateway keeps its own credentials on its volume.
+  reenroll=""
+  if ! gw_ok; then
     api POST "/api/v3/gateways/${GATEWAY_ID}/token-auth/generate-enrollment-token" '{}' | jq -r '"enrollment-token=" + .token' \
       | secret_apply "${GW_NS}" gateway-enrollment-token
+    h status infisical-gateway -n "${GW_NS}" >/dev/null 2>&1 && reenroll=true
   fi
   h upgrade --install infisical-gateway infisical-helm-charts/infisical-gateway --version "${CHART_INFISICAL_GATEWAY_VERSION}" \
     --namespace "${GW_NS}" \
@@ -107,8 +114,10 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
     --set securityContext.allowPrivilegeEscalation=false --set 'securityContext.capabilities.drop={ALL}' \
     --set securityContext.seccompProfile.type=RuntimeDefault \
     --wait --timeout 5m >/dev/null
-  # Direct-listen gateways report directHeartbeat; relay gateways report heartbeat.
-  gw_ok() { [[ -n "$(api GET "/api/v3/gateways/${GATEWAY_ID}" | jq -r '.directHeartbeat // .heartbeat // empty')" ]]; }
+  # An existing Gateway pod read the old token at start; restart it to read the new one.
+  if [[ -n "${reenroll}" ]]; then
+    k -n "${GW_NS}" delete pod -l app.kubernetes.io/instance=infisical-gateway --wait=true >/dev/null 2>&1 || true
+  fi
   wait_until 120 gw_ok || warn "the Infisical Gateway has not reported a heartbeat yet"
   info "Infisical Gateway ${GW_NAME} (${GATEWAY_ID}) reviews Kubernetes tokens; ALLOW_INTERNAL_IP_CONNECTIONS is off"
 else

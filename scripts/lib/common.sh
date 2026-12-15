@@ -102,14 +102,22 @@ ensure_namespace() {
 # starts clean and cleanup deletes only what the kit owns.
 TEST_NS_LABEL="vks-validation.infisical.com/test-namespace"
 ensure_test_namespace() {
-  local name="$1" level="$2" owned
-  if k get namespace "${name}" >/dev/null 2>&1; then
-    owned="$(k get namespace "${name}" -o json | jq -r --arg l "${TEST_NS_LABEL}" '.metadata.labels[$l] // empty')"
+  local name="$1" level="$2" current owned
+  # --ignore-not-found prints nothing only when the namespace is absent; any other error
+  # stops the script instead of being taken for "absent".
+  current="$(k get namespace "${name}" --ignore-not-found -o json)"
+  if [[ -n "${current}" ]]; then
+    owned="$(jq -r --arg l "${TEST_NS_LABEL}" '.metadata.labels[$l] // empty' <<<"${current}")"
     [[ "${owned}" == true ]] || die "namespace ${name} exists and was not created by this kit; delete or rename it, then run again"
     k delete namespace "${name}" --wait=true --timeout=300s >/dev/null
   fi
-  ensure_namespace "${name}" "${level}"
-  k label namespace "${name}" --overwrite "${TEST_NS_LABEL}=true" >/dev/null
+  # create (not apply) fails if a namespace of this name appeared in the meantime.
+  k create namespace "${name}" >/dev/null
+  k label namespace "${name}" --overwrite "${TEST_NS_LABEL}=true" \
+    "pod-security.kubernetes.io/enforce=${level}" \
+    "pod-security.kubernetes.io/audit=restricted" \
+    "pod-security.kubernetes.io/warn=restricted" >/dev/null
+  info "namespace ${name} (test namespace, PSA enforce=${level})"
 }
 
 # Applies a Secret from KEY=VALUE lines on stdin, so values never appear in process

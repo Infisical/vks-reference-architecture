@@ -9,7 +9,9 @@ metadata:
 data:
   config.yaml: |
     infisical:
-      address: "https://envoy.tanzu-system-ingress.svc.cluster.local"
+      # Infisical's public hostname: the agent trusts only the CAs in its image, so this
+      # name needs a certificate from a public CA (not the in-cluster Envoy name).
+      address: "https://infisical.example.com"
       auth:
         type: kubernetes
         config:

@@ -125,7 +125,7 @@ Validated on December 13, 2026 in the Broadcom VKS validation lab with an Enterp
 | PSA-01 | PASS | PASS | Every namespace at its documented level, no running pod violating it |
 | SRV-01 | Not run | Not run | Standard image (the FIPS image needs a FIPS license and a separate install) |
 
-Option A: 23 PASS, 3 SKIP (Option B tests). Option B: 28 PASS. Rotation times are single samples; they depend on the Operator resync interval and the CSI driver's remount cycle.
+Option A: 23 PASS; the Option B tests (HA-02, HA-02b, HA-03, HA-03b, DR-01) were skipped. Option B: 28 PASS. Not run in either: SRV-01, ISO-07, HA-04. Rotation times are single samples; they depend on the Operator resync interval and the CSI driver's remount cycle.
 
 ### Notes from the lab
 

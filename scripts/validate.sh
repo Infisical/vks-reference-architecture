@@ -234,12 +234,13 @@ if want ISO; then
     k -n "${ns}" delete pod "${name}" --wait=false >/dev/null 2>&1 || true
     [[ "${out}" == *probe:* ]] && echo "${out##*probe:}" | cut -c1-3 || echo noprobe
   }
-  # Prints "open" if a TCP connection to HOST:PORT succeeds, "closed" if it does not, or
-  # "noprobe" if the probe pod never ran. Usage: tcp_probe NAMESPACE HOST PORT
+  # Prints "open" if a TCP connection to HOST:PORT succeeds, "closed" if it times out or is
+  # refused, "error:<curl exit code>" for anything else (DNS, setup), or "noprobe" if the
+  # probe pod never ran. Usage: tcp_probe NAMESPACE HOST PORT
   tcp_probe() {
     local ns="$1" host="$2" port="$3" out="" name="tcp-probe-${RANDOM}" phase=""
     k -n "${ns}" run "${name}" --restart=Never --image="${CURL_IMAGE}" \
-      --overrides="{\"spec\":{\"securityContext\":${POD_SC},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[\"-s\",\"-o\",\"/dev/null\",\"-w\",\"probe:%{time_connect}\",\"--connect-timeout\",\"5\",\"--max-time\",\"6\",\"telnet://${host}:${port}\"],\"securityContext\":${CTR_SC}}]}}" >/dev/null 2>&1 || true
+      --overrides="{\"spec\":{\"securityContext\":${POD_SC},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[\"-s\",\"-o\",\"/dev/null\",\"-w\",\"probe:%{time_connect}:%{exitcode}\",\"--connect-timeout\",\"5\",\"--max-time\",\"6\",\"telnet://${host}:${port}\"],\"securityContext\":${CTR_SC}}]}}" >/dev/null 2>&1 || true
     for _ in $(seq 1 60); do
       phase="$(k -n "${ns}" get pod "${name}" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
       [[ "${phase}" == Succeeded || "${phase}" == Failed ]] && break
@@ -247,10 +248,14 @@ if want ISO; then
     done
     out="$(k -n "${ns}" logs "${name}" 2>/dev/null || true)"
     k -n "${ns}" delete pod "${name}" --wait=false >/dev/null 2>&1 || true
-    # time_connect stays 0 when no connection was made.
-    if [[ "${out}" != *probe:* ]]; then echo noprobe
-    elif awk -v t="${out##*probe:}" 'BEGIN { exit !(t + 0 > 0) }'; then echo open
-    else echo closed; fi
+    # time_connect stays 0 when no connection was made. Exit codes: 28 timeout (dropped
+    # by a NetworkPolicy), 7 connection refused.
+    local res connect code
+    if [[ "${out}" != *probe:* ]]; then echo noprobe; return; fi
+    res="${out##*probe:}"; connect="${res%%:*}"; code="${res##*:}"
+    if awk -v t="${connect}" 'BEGIN { exit !(t + 0 > 0) }'; then echo open
+    elif [[ "${code}" == 28 || "${code}" == 7 ]]; then echo closed
+    else echo "error:${code}"; fi
   }
   direct="http://infisical-infisical-standalone-infisical.${NS_INFISICAL}.svc.cluster.local:8080"
   # Control: a tenant pod reaches Infisical through the ingress proxy over verified HTTPS.
@@ -268,14 +273,20 @@ if want ISO; then
       record ISO-05 FAIL "Infisical pods reachable without the ingress proxy" "tenant: ${tenant_direct}, unrelated namespace: ${other_direct}"
     fi
   fi
-  # ISO-07: only Infisical reaches PostgreSQL and Redis. Control: Infisical itself is up
-  # (SRV-02), so a closed port here is the NetworkPolicy, not a missing service.
+  # ISO-07: only Infisical reaches PostgreSQL and Redis. Each Service must have ready
+  # endpoints first, so a closed port is the NetworkPolicy, not a missing service.
   if default_profile; then
     stores=("postgresql.${NS_INFISICAL}.svc.cluster.local:5432" "redis-master.${NS_INFISICAL}.svc.cluster.local:6379")
   else
     stores=("infisical-db-rw.${NS_DATA}.svc.cluster.local:5432" "redis.${NS_DATA}.svc.cluster.local:6379")
   fi
   reachable=""; probes=""
+  for hp in "${stores[@]}"; do
+    svc="${hp%%.*}"; svc_ns="$(cut -d. -f2 <<<"${hp}")"
+    ready="$(k -n "${svc_ns}" get endpointslices -l "kubernetes.io/service-name=${svc}" -o json \
+      | jq '[.items[].endpoints[]? | select(.conditions.ready != false)] | length')"
+    [[ "${ready}" -gt 0 ]] || reachable+="${svc}(no ready endpoints) "
+  done
   for ns in "${NS_APPS}" untrusted; do
     for hp in "${stores[@]}"; do
       r="$(tcp_probe "${ns}" "${hp%:*}" "${hp##*:}")"
@@ -284,7 +295,7 @@ if want ISO; then
     done
   done
   [[ -z "${reachable}" ]] && record ISO-07 PASS "no pod outside Infisical reaches PostgreSQL or Redis (NetworkPolicy)" "${probes}" \
-    || record ISO-07 FAIL "data stores reachable from outside Infisical" "${reachable}"
+    || record ISO-07 FAIL "data stores reachable from outside Infisical, or the probe could not run" "${reachable}"
   k delete namespace untrusted --wait=false >/dev/null
 fi
 
@@ -459,8 +470,10 @@ EOF
   k -n dr-restore wait cluster.postgresql.cnpg.io/dr-db --for=condition=Ready --timeout=600s >/dev/null || warn "restore database not ready"
   k -n dr-restore wait pod/dr-redis --for=condition=Ready --timeout=120s >/dev/null || warn "restore Redis not ready"
   restore_ok=true
-  k -n dr-restore exec -i dr-db-1 -c postgres -- pg_restore --no-owner --no-privileges --role=infisical --exit-on-error -d infisical \
-    < <(gpg --batch --quiet --decrypt --passphrase-file "${passfile}" "${dump}") 2>"${EVIDENCE_DIR}/dr-restore.txt" || restore_ok=false
+  # One pipeline, so with pipefail a gpg failure counts as much as a pg_restore failure.
+  gpg --batch --quiet --decrypt --passphrase-file "${passfile}" "${dump}" 2>"${EVIDENCE_DIR}/dr-decrypt.txt" \
+    | k -n dr-restore exec -i dr-db-1 -c postgres -- pg_restore --no-owner --no-privileges --role=infisical --exit-on-error -d infisical \
+      2>"${EVIDENCE_DIR}/dr-restore.txt" || restore_ok=false
   img="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}')"
   k apply -f - >/dev/null <<EOF
 apiVersion: v1
@@ -476,7 +489,7 @@ spec:
       readinessProbe: {httpGet: {path: /api/status, port: 8080}, periodSeconds: 5}
 EOF
   if [[ "${restore_ok}" != true ]]; then
-    record DR-01 FAIL "pg_restore reported errors (see dr-restore.txt)"
+    record DR-01 FAIL "decryption or pg_restore failed (see dr-decrypt.txt and dr-restore.txt)"
   elif k -n dr-restore wait pod/dr-infisical --for=condition=Ready --timeout=420s >/dev/null 2>&1; then
     pf="$(port_forward dr-restore pod/dr-infisical 18090:8080)"; sleep 4
     # Compare every payments secret (both folders) and the identity list, not one value.
@@ -577,14 +590,17 @@ EOF
       api POST /api/v1/audit-log-streams/custom "$(jq -cn --arg u "http://audit-sink.${NS_INFISICAL}.svc.cluster.local:8080/" '{credentials:{url:$u, headers:[{key:"X-Source",value:"infisical-vks"}]}}')" >/dev/null \
         && state_set AUDIT_STREAM created || record AUD-02 FAIL "could not create the audit log stream"
     fi
-    set_secret / FEATURE_FLAGS "{\"auditStream\":\"$(date +%s)\"}"
-    # Look for the update this test just made, not for any event.
-    if wait_until 60 sh -c "kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_INFISICAL} logs audit-sink | grep -q -i -E 'update-secret|FEATURE_FLAGS'"; then
+    # Create a secret whose name exists only in this run, and look for that name: no other
+    # event can match it.
+    stream_key="AUDIT_STREAM_CHECK_$(rand_hex 6 | tr 'a-f' 'A-F')"
+    api POST "/api/v4/secrets/${stream_key}" "$(jq -cn --arg p "${PAYMENTS_PROJECT}" '{projectId:$p, environment:"prod", secretPath:"/", secretValue:"audit-stream-check"}')" >/dev/null || true
+    if wait_until 60 sh -c "kubectl ${KUBE_CONTEXT:+--context ${KUBE_CONTEXT}} -n ${NS_INFISICAL} logs audit-sink | grep -q '${stream_key}'"; then
       k -n "${NS_INFISICAL}" logs audit-sink | tail -3 > "${EVIDENCE_DIR}/audit-stream-sample.json"
       record AUD-02 PASS "audit events stream to an HTTP collector (stands in for Splunk, Datadog, Cribl)"
     else
-      record AUD-02 FAIL "no audit events reached the collector"
+      record AUD-02 FAIL "the audit event for ${stream_key} did not reach the collector"
     fi
+    api DELETE "/api/v4/secrets/${stream_key}" "$(jq -cn --arg p "${PAYMENTS_PROJECT}" '{projectId:$p, environment:"prod", secretPath:"/"}')" >/dev/null || true
   fi
 fi
 

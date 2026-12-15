@@ -42,7 +42,7 @@ show() { if [[ -s "${EVIDENCE_DIR}/$1" ]]; then cat "${EVIDENCE_DIR}/$1"; else e
   echo
   echo "| Package | Chart version | App version | Namespace |"
   echo "|---|---|---|---|"
-  h list -A -o json 2>/dev/null | jq -r '.[] | select(.name | test("^(infisical|infisical-operator|infisical-agent-injector|infisical-csi-provider|infisical-pki-issuer|csi|cnpg|redis|envoy-gateway|cert-manager)$")) | (.chart | capture("^(?<n>.+)-(?<v>v?[0-9][^-]*)$")) as $c
+  h list -A -o json 2>/dev/null | jq -r '.[] | select(.name | test("^(infisical|infisical-gateway|infisical-operator|infisical-agent-injector|infisical-csi-provider|infisical-pki-issuer|csi|cnpg|redis|envoy-gateway|cert-manager)$")) | (.chart | capture("^(?<n>.+)-(?<v>v?[0-9][^-]*)$")) as $c
     | "| \($c.n) | \($c.v) | \(.app_version) | \(.namespace) |"' | sort -u || true
   img="$(k -n "${NS_INFISICAL}" get deploy infisical-infisical-standalone-infisical -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)"
   [[ -n "${img}" ]] && { echo; echo "Running Infisical image: \`${img}\`"; }

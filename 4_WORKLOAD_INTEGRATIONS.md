@@ -1,6 +1,6 @@
 # Workload Integrations
 
-Connect workloads on the VKS cluster to Infisical. Each workload authenticates with **Kubernetes Auth**: it presents its short-lived service account token, and the token is checked with the Kubernetes TokenReview API. Workloads hold no Infisical client secrets. Every client reaches Infisical over HTTPS through Contour's Envoy at `https://envoy.tanzu-system-ingress.svc.cluster.local`, the in-cluster name on Infisical's certificate, and verifies it against the CA in Secret `infisical-ca` ([Step 3](3A_INFISICAL_HELM.md)).
+Connect workloads on the VKS cluster to Infisical. Each workload authenticates with **Kubernetes Auth**: it presents its short-lived service account token, and the token is checked with the Kubernetes TokenReview API. Workloads hold no Infisical client secrets. The Secrets Operator, CSI provider, PKI Issuer, and Infisical Gateway reach Infisical over HTTPS through Contour's Envoy at `https://envoy.tanzu-system-ingress.svc.cluster.local`, the in-cluster name on Infisical's certificate, and verify it against the CA in `infisical-ca` ([Step 3](3A_INFISICAL_HELM.md)). The Agent Injector's agent uses Infisical's public hostname (step 4).
 
 The Secrets Operator writes secrets into Kubernetes Secrets by design. Choose the Agent Injector or the CSI provider when secrets must not be stored in etcd. Teams that already run the External Secrets Operator can use its Infisical provider instead of the Infisical Secrets Operator (step 7).
 
@@ -105,7 +105,7 @@ helm upgrade --install infisical-agent-injector infisical-helm-charts/infisical-
 sed "s/<identity-id>/<checkout-app-identity-id>/" manifests/agent-injector-example.yaml | kubectl apply -f -
 ```
 
-The agent verifies Infisical's certificate against the certificate authorities in its image and has no setting for a private CA bundle, so use the Agent Injector with Infisical served under a certificate from a public CA.
+The agent verifies Infisical's certificate against the certificate authorities in its image and has no setting for a private CA bundle. The example therefore points the agent at Infisical's public hostname (`infisical.example.com`), which needs a certificate from a public CA. Issue that certificate separately from the one for Envoy's in-cluster name, which a public CA cannot cover: for example, a second `Certificate` and a second TLS entry on the Ingress for the public hostname.
 
 The injector controller sets no security context, so its namespace needs `baseline`. The annotation `org.infisical.com/agent-set-security-context: "true"` gives the injected containers a security context that meets `restricted`. The agent's template polling interval must be 60 seconds or more.
 

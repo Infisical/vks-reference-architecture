@@ -30,11 +30,22 @@ step "Root secrets"
 # mode requires it). The key cannot change once data is encrypted with it.
 # Never generate a new key for an installation that already has one: that would replace
 # infisical-secrets and leave the existing data unreadable.
-if [[ -z "$(state_get ENCRYPTION_KEY)" ]] && k -n "${NS_INFISICAL}" get secret infisical-secrets >/dev/null 2>&1; then
+# --ignore-not-found prints nothing only when the Secret is absent; any other error stops
+# the script, so an API failure is never taken for "no installation".
+if [[ -z "$(state_get ENCRYPTION_KEY)" ]]; then
+  existing_secret="$(k -n "${NS_INFISICAL}" get secret infisical-secrets --ignore-not-found -o name)"
+fi
+if [[ -z "$(state_get ENCRYPTION_KEY)" && -n "${existing_secret:-}" ]]; then
   die "Secret infisical-secrets already exists, but ${STATE_DIR} has no ENCRYPTION_KEY. Restore the state directory of the run that installed it (or the escrowed key) before running install.sh"
 fi
 ENCRYPTION_KEY="$(state_get_or_create ENCRYPTION_KEY 'rand_b64 32')"
-[[ ${#ENCRYPTION_KEY} -eq 44 ]] || die "stored ENCRYPTION_KEY is not a 256-bit base64 key. Check ${STATE_DIR}/credentials.env"
+# New keys are 256-bit base64 (44 characters). Earlier versions of this kit generated a
+# 32-character hex key for the standard image; keep accepting it, because the key cannot
+# change once data is encrypted with it. The FIPS image needs the base64 form.
+if [[ ${#ENCRYPTION_KEY} -ne 44 ]]; then
+  [[ "${INFISICAL_FIPS}" != true && "${ENCRYPTION_KEY}" =~ ^[0-9a-f]{32}$ ]] \
+    || die "stored ENCRYPTION_KEY is neither a 256-bit base64 key nor (standard image only) a 32-character hex key. Check ${STATE_DIR}/credentials.env"
+fi
 # Until the first admin exists, anyone who can reach the instance could claim it; the setup
 # token closes that window (docs: Protect the initial admin setup).
 SETUP_TOKEN="$(state_get_or_create INSTANCE_SETUP_TOKEN 'rand_hex 16')"
