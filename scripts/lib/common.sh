@@ -15,10 +15,29 @@ if [[ -f "${REPO_ROOT}/config.env" ]]; then
   source "${REPO_ROOT}/config.env"
 fi
 eval "$(grep -E '^[A-Z_]+=' "${REPO_ROOT}/config.env.example" | sed -E 's/^([A-Z_]+)=/: "${\1:=/; s/$/}"/')"
+# The license can come from a private file instead of the environment.
+if [[ -z "${INFISICAL_LICENSE_KEY:-}" && -n "${INFISICAL_LICENSE_KEY_FILE:-}" ]]; then
+  [[ -r "${INFISICAL_LICENSE_KEY_FILE}" ]] || { echo "INFISICAL_LICENSE_KEY_FILE ${INFISICAL_LICENSE_KEY_FILE} is not readable" >&2; exit 1; }
+  INFISICAL_LICENSE_KEY="$(tr -d '[:space:]' < "${INFISICAL_LICENSE_KEY_FILE}")"
+fi
+
+# The proxy in front of Infisical: its namespace (admitted by the NetworkPolicy) and the
+# in-cluster HTTPS address clients use.
+case "${INGRESS_MODE}" in
+  ingress)
+    PROXY_NAMESPACE="${INGRESS_SERVICE%%/*}"
+    : "${INFISICAL_INTERNAL_URL:=https://${INGRESS_SERVICE##*/}.${PROXY_NAMESPACE}.svc.cluster.local}" ;;
+  gateway)
+    PROXY_NAMESPACE="${GATEWAY_CONTROLLER_NAMESPACE}"
+    : "${INFISICAL_INTERNAL_URL:=https://infisical-https.envoy-gateway-system.svc.cluster.local}" ;;
+  *) echo "INGRESS_MODE must be ingress or gateway, not ${INGRESS_MODE}" >&2; exit 1 ;;
+esac
 
 NS_INFISICAL="infisical"
 NS_DATA="infisical-data"
 NS_GATEWAY="infisical-gateway"
+# Namespaces only the gateway mode uses.
+GATEWAY_NAMESPACES=(); [[ "${INGRESS_MODE}" == gateway ]] && GATEWAY_NAMESPACES=("${NS_GATEWAY}")
 NS_OPERATOR="infisical-operator"
 NS_APPS="team-payments"
 NS_APPS_B="team-checkout"
@@ -76,6 +95,29 @@ ensure_namespace() {
     "pod-security.kubernetes.io/audit=restricted" \
     "pod-security.kubernetes.io/warn=restricted" >/dev/null
   info "namespace ${name} (PSA enforce=${level})"
+}
+
+# A namespace that exists only for one test. Refuses a namespace of the same name that the
+# kit did not create, and recreates one left by an earlier, interrupted run, so every test
+# starts clean and cleanup deletes only what the kit owns.
+TEST_NS_LABEL="vks-validation.infisical.com/test-namespace"
+ensure_test_namespace() {
+  local name="$1" level="$2" current owned
+  # --ignore-not-found prints nothing only when the namespace is absent; any other error
+  # stops the script instead of being taken for "absent".
+  current="$(k get namespace "${name}" --ignore-not-found -o json)"
+  if [[ -n "${current}" ]]; then
+    owned="$(jq -r --arg l "${TEST_NS_LABEL}" '.metadata.labels[$l] // empty' <<<"${current}")"
+    [[ "${owned}" == true ]] || die "namespace ${name} exists and was not created by this kit; delete or rename it, then run again"
+    k delete namespace "${name}" --wait=true --timeout=300s >/dev/null
+  fi
+  # create (not apply) fails if a namespace of this name appeared in the meantime.
+  k create namespace "${name}" >/dev/null
+  k label namespace "${name}" --overwrite "${TEST_NS_LABEL}=true" \
+    "pod-security.kubernetes.io/enforce=${level}" \
+    "pod-security.kubernetes.io/audit=restricted" \
+    "pod-security.kubernetes.io/warn=restricted" >/dev/null
+  info "namespace ${name} (test namespace, PSA enforce=${level})"
 }
 
 # Applies a Secret from KEY=VALUE lines on stdin, so values never appear in process

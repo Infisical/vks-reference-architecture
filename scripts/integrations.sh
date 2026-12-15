@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Installs the four ways workloads consume Infisical on VKS and proves each one works:
+# Installs the four ways workloads consume Infisical on VKS and checks each one:
 #   1. Secrets Operator  -> payments-api reads synced Kubernetes Secrets (team-payments)
-#   2. Agent Injector    -> checkout-web gets a rendered file from a sidecar, no Secret object (team-checkout)
+#   2. Agent Injector    -> the injector controller (INJ-00); see 4_WORKLOAD_INTEGRATIONS.md for an injected workload
 #   3. CSI provider      -> payments-worker mounts secrets as files, no Secret object (team-payments)
 #   4. PKI Issuer        -> cert-manager issues payments-api TLS from Infisical's private CA
 # All workloads authenticate with Kubernetes Auth and run under the "restricted" Pod Security profile.
@@ -11,7 +11,6 @@ bind_state_to_cluster
 api_connect
 
 PAYMENTS_ID="$(k -n "${NS_APPS}" get secret infisical-identity-payments-app -o jsonpath='{.data.identityId}' | base64 -d)"
-CHECKOUT_ID="$(k -n "${NS_APPS_B}" get secret infisical-identity-checkout-app -o jsonpath='{.data.identityId}' | base64 -d)"
 PAYMENTS_PROJECT="$(state_get PROJECT_PAYMENTS)"
 BUSYBOX="$(image_repo docker.io/library/busybox):1.37"
 
@@ -33,17 +32,21 @@ k label namespace "${NS_OPERATOR}" --overwrite infisical.com/client=true >/dev/n
 h upgrade --install infisical-operator infisical-helm-charts/secrets-operator --version "${CHART_OPERATOR_VERSION}" \
   --namespace "${NS_OPERATOR}" \
   --set controllerManager.manager.image.repository="$(image_repo docker.io/infisical/kubernetes-operator)" \
-  --set hostAPI="${INTERNAL_URL}/api" \
+  --set hostAPI="${INFISICAL_INTERNAL_URL}/api" \
   --set namespaceIsolation=true \
+  --set "scopedNamespaces={${NS_APPS}}" --set scopedRBAC=true \
   --set controllerManager.replicas=2 \
   --wait --timeout 5m >/dev/null
-info "operator running with 2 replicas (leader election), namespace isolation on"
+info "operator running with 2 replicas (leader election), scoped to ${NS_APPS} with namespaced RBAC"
 
 k apply -f - >/dev/null <<EOF
 apiVersion: secrets.infisical.com/v1beta1
 kind: InfisicalConnection
 metadata: {name: infisical, namespace: ${NS_APPS}}
-spec: {address: "${INTERNAL_URL}"}
+spec:
+  address: "${INFISICAL_INTERNAL_URL}"
+  tls:
+    caCertificate: {name: lab-root-ca, namespace: ${NS_APPS}, key: ca.crt}
 ---
 apiVersion: secrets.infisical.com/v1beta1
 kind: InfisicalAuth
@@ -131,85 +134,11 @@ else
 fi
 info "injector webhook running"
 
-k apply -f - >/dev/null <<EOF
-apiVersion: v1
-kind: ConfigMap
-metadata: {name: checkout-agent, namespace: ${NS_APPS_B}}
-data:
-  config.yaml: |
-    infisical:
-      address: "${INTERNAL_URL}"
-      auth:
-        type: kubernetes
-        config:
-          identity-id: "${CHECKOUT_ID}"
-    templates:
-      - destination-path: /infisical/secrets
-        template-content: |
-          {{- with listSecretsByProjectSlug "checkout" "prod" "/" }}{{ range . }}{{ .Key }}={{ .Value }}
-          {{ end }}{{ end }}
-          {{- with listSecretsByProjectSlug "checkout" "prod" "/database" }}{{ range . }}{{ .Key }}={{ .Value }}
-          {{ end }}{{ end }}
-        config:
-          polling-interval: 60s
----
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: checkout-web, namespace: ${NS_APPS_B}}
-spec:
-  replicas: 1
-  selector: {matchLabels: {app: checkout-web}}
-  template:
-    metadata:
-      labels: {app: checkout-web}
-      annotations:
-        org.infisical.com/inject: "true"
-        org.infisical.com/inject-mode: sidecar-init
-        org.infisical.com/agent-config-map: checkout-agent
-        org.infisical.com/agent-image: $(image_repo docker.io/infisical/cli):${INFISICAL_CLI_TAG}
-        org.infisical.com/agent-set-security-context: "true"
-        org.infisical.com/agent-revoke-on-shutdown: "true"
-    spec:
-      serviceAccountName: checkout-app
-      securityContext: ${POD_SC}
-      containers:
-        - name: app
-          image: ${BUSYBOX}
-          command: [sh, -c, 'echo "secrets file has \$(wc -l < /infisical/secrets) lines"; sleep 1000000']
-          securityContext: ${CTR_SC}
-          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 32Mi}}
-EOF
-# The agent reads its ConfigMap only at start, so restart to pick up config changes.
-k -n "${NS_APPS_B}" rollout restart deploy/checkout-web >/dev/null
-if k -n "${NS_APPS_B}" rollout status deploy/checkout-web --timeout=180s >/dev/null 2>&1; then
-  pod="$(newest_pod "${NS_APPS_B}" app=checkout-web)"
-  containers="$(k -n "${NS_APPS_B}" get pod "${pod}" -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}')"
-  if k -n "${NS_APPS_B}" exec "${pod}" -c app -- grep -q '^DB_PASSWORD=' /infisical/secrets; then
-    record INJ-01 PASS "Agent sidecar rendered checkout/prod to /infisical/secrets" "containers: ${containers}"
-  else
-    record INJ-01 FAIL "pod started but /infisical/secrets is missing DB_PASSWORD" "containers: ${containers}"
-  fi
-  # Compare values, not key names: no Secret in the namespace may contain any value
-  # the agent rendered.
-  # The values go through a private file, not jq's command-line arguments.
-  vals_file="$(mktemp "${STATE_DIR}/rendered.XXXXXX")"
-  k -n "${NS_APPS_B}" exec "${pod}" -c app -- cat /infisical/secrets | sed -n 's/^[A-Z_]*=//p' \
-    | jq -Rsc 'split("\n") | map(select(length > 6))' > "${vals_file}"
-  n_vals="$(jq length "${vals_file}")"
-  leaked="$(k -n "${NS_APPS_B}" get secrets -o json | jq -r --slurpfile vals "${vals_file}" \
-    '[.items[] | select((.data // {}) | to_entries | map(.value | @base64d) | any(. as $v | $vals[0] | index($v))) | .metadata.name] | join(",")')"
-  rm -f "${vals_file}"
-  if [[ "${n_vals}" == 0 ]]; then
-    record INJ-02 FAIL "agent rendered no secret values to compare"
-  elif [[ -n "${leaked}" ]]; then
-    record INJ-02 FAIL "Kubernetes Secret(s) in ${NS_APPS_B} hold checkout secret values" "${leaked}"
-  else
-    record INJ-02 PASS "no Kubernetes Secret in ${NS_APPS_B} holds any value the agent rendered" "${n_vals} values checked"
-  fi
-else
-  record INJ-01 FAIL "checkout-web did not start"
-  k -n "${NS_APPS_B}" get events --sort-by=.lastTimestamp | tail -5 | sed 's/^/    /'
-fi
+# The example injected Deployment (manifests/agent-injector-example.yaml) is not deployed
+# here: the agent verifies Infisical's certificate against the CAs in its image, and this
+# kit serves Infisical with a certificate from its own lab CA. Remove it if an earlier run
+# of the kit created it.
+k -n "${NS_APPS_B}" delete deploy/checkout-web configmap/checkout-agent --ignore-not-found >/dev/null
 
 # ===========================================================================
 step "3. Secrets Store CSI driver ${CHART_CSI_DRIVER_VERSION} and Infisical provider ${CHART_CSI_PROVIDER_VERSION}"
@@ -234,7 +163,9 @@ metadata: {name: payments-worker, namespace: ${NS_APPS}}
 spec:
   provider: infisical
   parameters:
-    infisicalUrl: "${INTERNAL_URL}"
+    infisicalUrl: "${INFISICAL_INTERNAL_URL}"
+    caCertificate: |
+$(sed 's/^/      /' "${STATE_DIR}/lab-root-ca.pem")
     authMethod: kubernetes
     identityId: "${PAYMENTS_ID}"
     projectId: "${PAYMENTS_PROJECT}"
@@ -326,7 +257,9 @@ apiVersion: infisical-issuer.infisical.com/v1alpha1
 kind: Issuer
 metadata: {name: infisical, namespace: ${NS_APPS}}
 spec:
-  url: "${INTERNAL_URL}"
+  url: "${INFISICAL_INTERNAL_URL}"
+  tls:
+    caCertificate: {name: lab-root-ca, namespace: ${NS_APPS}, key: ca.crt}
   application: payments-services
   profile: internal-tls
   authentication:

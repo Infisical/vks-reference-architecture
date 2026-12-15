@@ -65,6 +65,65 @@ for pair in "${NS_APPS}:payments-app" "${NS_APPS_B}:checkout-app" "${NS_APPS}:pa
   k -n "${ns}" create serviceaccount "${sa}" --dry-run=client -o yaml | k apply -f - >/dev/null
   info "${ns}/${sa} (no cluster-level permissions)"
 done
+if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
+  # Infisical's Kubernetes Auth docs, "Gateway as Reviewer": an Infisical Gateway in the
+  # cluster reviews workload tokens with its own service account (system:auth-delegator).
+  # The instance never calls the Kubernetes API itself, so ALLOW_INTERNAL_IP_CONNECTIONS stays
+  # off, and no long-lived reviewer token exists. The Gateway is an Enterprise feature.
+  REVIEW_MODE=gateway
+  GW_NS=infisical-k8s-gateway
+  GW_NAME=vks-token-reviewer
+  ensure_namespace "${GW_NS}" restricted
+  GATEWAY_ID="$(state_get INFISICAL_GATEWAY_ID)"
+  if [[ -z "${GATEWAY_ID}" ]]; then
+    # With read replicas (production profile), Infisical can create the Gateway and then
+    # fail its own read-back ("Auth method missing after create") because the replica
+    # has not caught up. The Gateway exists then, so look it up by name.
+    GATEWAY_ID="$(api POST /api/v3/gateways "$(jq -cn --arg n "${GW_NAME}" '{name:$n, authMethod:{method:"token"}}')" 2>/dev/null \
+      | jq -r '.id // empty' || true)"
+    if [[ -z "${GATEWAY_ID}" ]]; then
+      sleep 3
+      GATEWAY_ID="$(api GET /api/v2/gateways | jq -r --arg n "${GW_NAME}" '.[] | select(.name == $n) | .id' | head -1)"
+    fi
+    [[ -n "${GATEWAY_ID}" ]] || die "could not create the Infisical Gateway ${GW_NAME}"
+    state_set INFISICAL_GATEWAY_ID "${GATEWAY_ID}"
+  fi
+  # Direct-listen gateways report directHeartbeat; relay gateways report heartbeat. A
+  # heartbeat means the Gateway has enrolled.
+  gw_ok() { [[ -n "$(api GET "/api/v3/gateways/${GATEWAY_ID}" | jq -r '.directHeartbeat // .heartbeat // empty')" ]]; }
+  # Issue a new one-time enrollment token (valid 1 hour) whenever the Gateway has not
+  # enrolled, including after an earlier run installed it and its token expired. Once
+  # enrolled, the Gateway keeps its own credentials on its volume.
+  reenroll=""
+  if ! gw_ok; then
+    api POST "/api/v3/gateways/${GATEWAY_ID}/token-auth/generate-enrollment-token" '{}' | jq -r '"enrollment-token=" + .token' \
+      | secret_apply "${GW_NS}" gateway-enrollment-token
+    h status infisical-gateway -n "${GW_NS}" >/dev/null 2>&1 && reenroll=true
+  fi
+  h upgrade --install infisical-gateway infisical-helm-charts/infisical-gateway --version "${CHART_INFISICAL_GATEWAY_VERSION}" \
+    --namespace "${GW_NS}" \
+    --set image.repository="$(image_repo docker.io/infisical/cli)" --set image.tag="${INFISICAL_CLI_TAG}" \
+    --set gateway.name="${GW_NAME}" --set gateway.domain="${INFISICAL_INTERNAL_URL}" \
+    --set gateway.enrollment.method=token --set gateway.enrollment.token.existingSecretRef=gateway-enrollment-token \
+    --set gateway.listenAddress="infisical-gateway.${GW_NS}.svc.cluster.local:8443" \
+    --set persistence.enabled=true --set persistence.storageClass="$(storage_class_flag)" --set persistence.size=1Gi \
+    --set 'extraEnv[0].name=SSL_CERT_FILE' --set 'extraEnv[0].value=/etc/infisical/ca/ca.crt' \
+    --set 'extraVolumes[0].name=lab-root-ca' --set 'extraVolumes[0].configMap.name=lab-root-ca' \
+    --set 'extraVolumeMounts[0].name=lab-root-ca' --set 'extraVolumeMounts[0].mountPath=/etc/infisical/ca' --set 'extraVolumeMounts[0].readOnly=true' \
+    --set podSecurityContext.seccompProfile.type=RuntimeDefault \
+    --set securityContext.allowPrivilegeEscalation=false --set 'securityContext.capabilities.drop={ALL}' \
+    --set securityContext.seccompProfile.type=RuntimeDefault \
+    --wait --timeout 5m >/dev/null
+  # An existing Gateway pod read the old token at start; restart it to read the new one.
+  if [[ -n "${reenroll}" ]]; then
+    k -n "${GW_NS}" delete pod -l app.kubernetes.io/instance=infisical-gateway --wait=true >/dev/null 2>&1 || true
+  fi
+  wait_until 120 gw_ok || warn "the Infisical Gateway has not reported a heartbeat yet"
+  info "Infisical Gateway ${GW_NAME} (${GATEWAY_ID}) reviews Kubernetes tokens; ALLOW_INTERNAL_IP_CONNECTIONS is off"
+else
+  # Without a license, Kubernetes Auth uses the API reviewer: one reviewer account calls
+  # TokenReview for every identity, and the instance needs ALLOW_INTERNAL_IP_CONNECTIONS.
+  REVIEW_MODE=api
 # One reviewer account calls TokenReview for every identity. Workload tokens can then be
 # audience-bound to Infisical, which they cannot be when each workload reviews its own token.
 k -n "${NS_INFISICAL}" create serviceaccount infisical-token-reviewer --dry-run=client -o yaml | k apply -f - >/dev/null
@@ -84,6 +143,7 @@ has_reviewer_token() { [[ -n "$(reviewer_token)" ]]; }
 wait_until 30 has_reviewer_token || die "reviewer token was not issued"
 REVIEWER_JWT="$(reviewer_token | base64 -d)"; export REVIEWER_JWT
 info "token reviewer ${NS_INFISICAL}/infisical-token-reviewer bound to system:auth-delegator"
+fi
 
 # ---------------------------------------------------------------------------
 step "Machine identities with Kubernetes Auth"
@@ -94,14 +154,23 @@ make_identity() {
   local iid; iid="$(once "IDENTITY_${key}" .identity.id POST /api/v1/identities \
     "$(jq -cn --arg n "${name}" --arg o "${ORG_ID}" '{name:$n, organizationId:$o, role:"no-access"}')")"
   local current; current="$(state_get "K8SAUTH_${key}")"
-  if [[ "${current}" != "reviewer;aud=${audience}" ]]; then
+  if [[ "${current}" != "${REVIEW_MODE};aud=${audience}" ]]; then
     local method=POST; [[ -n "${current}" ]] && method=PATCH
-    api "${method}" "/api/v1/auth/kubernetes-auth/identities/${iid}" "$(jq -cn \
-      --arg host "${K8S_HOST}" --arg ca "${K8S_CA}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
-      '{kubernetesHost:$host, caCert:$ca, verifyTlsCertificate:true, tokenReviewMode:"api", tokenReviewerJwt:env.REVIEWER_JWT,
-        allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
-        accessTokenTTL:3600, accessTokenMaxTTL:86400}')" >/dev/null
-    state_set "K8SAUTH_${key}" "reviewer;aud=${audience}"
+    local body
+    if [[ "${REVIEW_MODE}" == gateway ]]; then
+      body="$(jq -cn --arg gw "${GATEWAY_ID}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
+        '{tokenReviewMode:"gateway", gatewayId:$gw, allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
+          accessTokenTTL:3600, accessTokenMaxTTL:86400}')"
+      # Moving an existing identity off the API reviewer also removes its stored reviewer token.
+      [[ "${method}" == PATCH ]] && body="$(jq -c '. + {tokenReviewerJwt: null}' <<<"${body}")"
+    else
+      body="$(jq -cn --arg host "${K8S_HOST}" --arg ca "${K8S_CA}" --arg ns "${ns}" --arg sa "${sa}" --arg aud "${audience}" \
+        '{kubernetesHost:$host, caCert:$ca, verifyTlsCertificate:true, tokenReviewMode:"api", tokenReviewerJwt:env.REVIEWER_JWT,
+          allowedNamespaces:$ns, allowedNames:$sa, allowedAudience:$aud,
+          accessTokenTTL:3600, accessTokenMaxTTL:86400}')"
+    fi
+    api "${method}" "/api/v1/auth/kubernetes-auth/identities/${iid}" "${body}" >/dev/null
+    state_set "K8SAUTH_${key}" "${REVIEW_MODE};aud=${audience}"
   fi
   if [[ -n "${project}" && -z "$(state_get "MEMBERSHIP_${key}")" ]]; then
     api POST "/api/v1/projects/${project}/memberships/identities/${iid}" \
@@ -126,8 +195,16 @@ if [[ -n "${INFISICAL_LICENSE_KEY:-}" ]]; then
   ISSUING_CA="$(once PKI_INT_CA .id POST /api/v1/cert-manager/ca/internal "$(jq -cn --arg p "${PKI_PROJECT}" \
     '{projectId:$p, name:"vks-lab-workloads", status:"active", configuration:{type:"intermediate", keyAlgorithm:"EC_prime256v1", commonName:"VKS Lab Workload Issuing CA", organization:"VKS Validation"}}')")"
   if [[ -z "$(state_get PKI_INT_SIGNED)" ]]; then
+    # The intermediate cannot start before the root. Take the root's start time from its
+    # certificate, so a client clock behind the server's does not matter.
+    nb="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    root_nb="$(api GET "/api/v1/cert-manager/ca/internal/${ROOT_CA}/certificate" | jq -r .certificate \
+      | openssl x509 -noout -startdate 2>/dev/null | cut -d= -f2 | tr -s ' ' \
+      | jq -Rr 'strptime("%b %d %H:%M:%S %Y GMT") | mktime | todate' 2>/dev/null || true)"
+    if [[ -z "${root_nb}" ]]; then sleep 5; nb="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    elif [[ "${root_nb}" > "${nb}" ]]; then nb="${root_nb}"; fi
     api POST "/api/v1/cert-manager/ca/internal/${ISSUING_CA}/certificate" "$(jq -cn --arg parent "${ROOT_CA}" \
-      --arg nb "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg na "$(not_after 5y)" \
+      --arg nb "${nb}" --arg na "$(not_after 5y)" \
       '{parentCaId:$parent, notBefore:$nb, notAfter:$na, maxPathLength:0}')" | jq -r .certificateChain > "${STATE_DIR}/infisical-pki-chain.pem"
     state_set PKI_INT_SIGNED "done"
   fi

@@ -7,7 +7,7 @@ SCRIPTS := scripts
 .DEFAULT_GOAL := help
 # The stages share credentials and cluster state; never run them in parallel.
 .NOTPARALLEL:
-.PHONY: help all preflight mirror-images platform install configure integrations validate report kind-up kind-down lint
+.PHONY: help all preflight platform install configure integrations validate report lint
 
 help: ## Show the available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -23,10 +23,7 @@ all: ## Install, validate, and write the report (limit tests with TESTS="ROT ISO
 preflight: ## Record cluster facts, Pod Security defaults, and outbound access
 	@$(SCRIPTS)/preflight.sh
 
-mirror-images: ## List required images and copy them to MIRROR_REGISTRY
-	@$(SCRIPTS)/mirror-images.sh
-
-platform: ## Create namespaces (default profile) or the production data tier and ingress
+platform: ## Namespaces, TLS ingress, NetworkPolicies; Option B also the HA data tier
 	@$(SCRIPTS)/platform.sh
 
 install: ## Install and bootstrap Infisical
@@ -41,16 +38,10 @@ integrations: ## Deploy the Secrets Operator, Agent Injector, CSI provider, and 
 validate: ## Run the validation tests (limit with TESTS="ROT ISO")
 	@$(SCRIPTS)/validate.sh $(TESTS)
 
-report: ## Write $$STATE_DIR/evidence/ra-evidence.md with the reference architecture tables
+report: ## Write the reference architecture evidence (STATE_DIR/evidence/ra-evidence.md)
 	@$(SCRIPTS)/report.sh
 
-kind-up: ## Create the local kind cluster that behaves like VKS
-	@hack/kind/up.sh
-
-kind-down: ## Delete the local kind cluster
-	@hack/kind/down.sh
-
 lint: ## Check shell scripts and YAML
-	@for f in $(SCRIPTS)/*.sh $(SCRIPTS)/lib/*.sh hack/kind/*.sh; do bash -n "$$f" || exit 1; done
-	@if command -v shellcheck >/dev/null; then shellcheck -S warning -x $(SCRIPTS)/*.sh $(SCRIPTS)/lib/*.sh hack/kind/*.sh; else echo "shellcheck not installed; syntax check only"; fi
+	@for f in $(SCRIPTS)/*.sh $(SCRIPTS)/lib/*.sh; do bash -n "$$f" || exit 1; done
+	@if command -v shellcheck >/dev/null; then shellcheck -S warning -x $(SCRIPTS)/*.sh $(SCRIPTS)/lib/*.sh; else echo "shellcheck not installed; syntax check only"; fi
 	@if command -v yamllint >/dev/null; then yamllint -d relaxed manifests; else echo "yamllint not installed; skipped YAML lint"; fi

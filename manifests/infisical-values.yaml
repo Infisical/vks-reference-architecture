@@ -1,12 +1,31 @@
-# Helm values for infisical-standalone 1.12.6 (Option A).
+# Helm values for infisical-standalone 1.12.14 (Option A).
 # Replace <storage-class> and generate both passwords with: openssl rand -hex 24
 # (hex only: the chart builds the database URL without escaping special characters).
 infisical:
   replicaCount: 3
   image:
     repository: infisical/infisical      # infisical/infisical-fips for FIPS mode (Enterprise)
-    tag: "v0.167.16"
+    tag: "v0.167.24"
   kubeSecretRef: infisical-secrets
+  # Infisical's Kubernetes hardening guide: a dedicated service account that does not mount
+  # its token (created in 3A step 3), and a read-only root filesystem with a writable /tmp.
+  serviceAccount: {create: false, name: infisical}
+  containerSecurityContext:
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    runAsNonRoot: true
+    capabilities: {drop: [ALL]}
+    seccompProfile: {type: RuntimeDefault}
+  # Trust the CA that issued the ingress certificate (ConfigMap infisical-ca), for calls
+  # Infisical makes to in-cluster HTTPS services such as the Infisical Gateway.
+  extraEnv:
+    - {name: NODE_EXTRA_CA_CERTS, value: /etc/infisical/ca/ca.crt}
+  extraVolumes:
+    - {name: infisical-ca, configMap: {name: infisical-ca}}
+    - {name: tmp, emptyDir: {}}
+  extraVolumeMounts:
+    - {name: infisical-ca, mountPath: /etc/infisical/ca, readOnly: true}
+    - {name: tmp, mountPath: /tmp}
   resources:
     requests: {cpu: 350m, memory: 768Mi}
     limits: {memory: 1500Mi}
@@ -20,17 +39,21 @@ infisical:
       matchLabelKeys: [pod-template-hash]
       labelSelector: {matchLabels: {component: infisical}}
 # The chart's bundled ingress-nginx (controller v1.1.0) is disabled. Infisical is
-# served over HTTPS through the Gateway in infisical-gateway.yaml.
+# served over HTTPS through the Contour Ingress in infisical-ingress.yaml.
 ingress:
   enabled: false
   nginx: {enabled: false}
+# The bundled charts' own NetworkPolicies admit every source, and NetworkPolicies add up,
+# so they are turned off; infisical-network-policy.yaml admits only Infisical.
 postgresql:
   auth:
     password: "<generate-a-password>"
   primary:
     persistence: {enabled: true, storageClass: "<storage-class>"}
+    networkPolicy: {enabled: false}
 redis:
   auth:
     password: "<generate-a-password>"
   master:
     persistence: {enabled: true, storageClass: "<storage-class>"}
+  networkPolicy: {enabled: false}

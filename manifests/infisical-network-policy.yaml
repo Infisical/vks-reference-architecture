@@ -1,0 +1,44 @@
+# NetworkPolicies from Infisical's Kubernetes hardening guide (Option A, bundled data
+# stores). Only the Contour ingress namespace (Envoy) reaches the Infisical API port.
+# Infisical reaches DNS, its PostgreSQL and Redis, the Infisical Gateway (token review),
+# and HTTPS (license server and integrations). The bundled data stores accept connections only from Infisical; the values
+# file turns off the bundled charts' own NetworkPolicies, which would admit any pod.
+# Without an Enterprise license, Kubernetes Auth uses the API reviewer: also allow egress
+# to the Kubernetes API server's port (6443 on VKS).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: infisical-api
+  namespace: infisical
+spec:
+  podSelector: {matchLabels: {component: infisical}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: tanzu-system-ingress}}
+      ports: [{protocol: TCP, port: 8080}]
+  egress:
+    - to:
+        - namespaceSelector: {}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to:
+        - podSelector: {matchLabels: {app.kubernetes.io/instance: infisical}}
+      ports: [{protocol: TCP, port: 5432}, {protocol: TCP, port: 6379}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: infisical-k8s-gateway}}
+      ports: [{protocol: TCP, port: 8443}]
+    - ports: [{protocol: TCP, port: 443}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bundled-data-stores
+  namespace: infisical
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/instance: infisical}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {component: infisical}}
+        - podSelector: {matchLabels: {app.kubernetes.io/instance: infisical}}
