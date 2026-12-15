@@ -13,12 +13,8 @@ source "$(dirname "$0")/lib/common.sh"
 require kubectl helm jq openssl
 bind_state_to_cluster
 
-if [[ "${STORAGE_PROVISIONER}" == local-path ]]; then
-  SC=local-path   # installed below
-else
-  SC="$(storage_class_flag)"
-  [[ -n "${SC}" ]] || die "no StorageClass: set STORAGE_CLASS or mark a default class on the cluster"
-fi
+SC="$(storage_class_flag)"
+[[ -n "${SC}" ]] || die "no StorageClass: set STORAGE_CLASS or mark a default class on the cluster"
 
 step "Namespaces and Pod Security levels"
 ensure_namespace "${NS_INFISICAL}" restricted
@@ -31,22 +27,6 @@ if ! default_profile; then
   ensure_namespace cnpg-system restricted
   k label namespace kube-system --overwrite infisical.com/client=true >/dev/null
 fi
-
-if [[ "${STORAGE_PROVISIONER}" == local-path ]]; then
-  step "Node-local storage (local-path provisioner ${LOCAL_PATH_VERSION})"
-  # For labs where vSphere volumes can't be provisioned. Volumes live on each node's disk,
-  # so they don't move with a pod to another node. Its helper pods use hostPath, which
-  # needs the privileged Pod Security level in its own namespace only.
-  k apply -f "https://raw.githubusercontent.com/rancher/local-path-provisioner/${LOCAL_PATH_VERSION}/deploy/local-path-storage.yaml" >/dev/null
-  k label namespace local-path-storage --overwrite pod-security.kubernetes.io/enforce=privileged >/dev/null
-  k -n local-path-storage rollout status deploy/local-path-provisioner --timeout=180s >/dev/null
-  SC=local-path
-  state_set INSTALLED_LOCAL_PATH true
-  warn "using node-local storage: persistent volumes are not vSphere volumes, and node drain (HA-04) is skipped"
-  # Make it the default class, so every chart that asks for a volume gets one.
-  k patch storageclass local-path -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}' >/dev/null
-fi
-
 
 # ---------------------------------------------------------------------------
 step "cert-manager"
@@ -231,7 +211,7 @@ step "NetworkPolicies for the Infisical pods"
 # egress is limited to DNS, the data stores, the Infisical Gateway, and HTTPS (license
 # server and integrations). Kubelet probes and kubectl port-forward are not affected.
 # Without a license, Kubernetes Auth reviews tokens through the Kubernetes API, which
-# Services translate to the API server's own port (6443 on VKS and kind). With a license,
+# Services translate to the API server's own port (6443 on VKS). With a license,
 # the Infisical Gateway does the review and Infisical needs no route to the API server.
 kube_api_egress=""
 [[ -z "${INFISICAL_LICENSE_KEY:-}" ]] && kube_api_egress="    - ports: [{protocol: TCP, port: 6443}]"
@@ -394,14 +374,23 @@ spec:
   podSelector: {}
   policyTypes: [Ingress]
   ingress:
+    # Replication and Sentinel traffic between the data pods themselves.
     - from:
         - podSelector: {}
+    # Infisical, on the PostgreSQL, Redis, and Sentinel ports only.
+    - from:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ${NS_INFISICAL}}}
+          podSelector: {matchLabels: {component: infisical}}
+      ports: [{protocol: TCP, port: 5432}, {protocol: TCP, port: 6379}, {protocol: TCP, port: 26379}]
+    # The CloudNativePG operator, which manages the PostgreSQL instances (status and
+    # failover through the instance manager on 8000).
+    - from:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}
+      ports: [{protocol: TCP, port: 8000}, {protocol: TCP, port: 5432}]
 EOF
 # The Infisical namespace's policy (infisical-api, above) admits only the ingress proxy; remove the
 # broader policy earlier versions of this kit created.
 k -n "${NS_INFISICAL}" delete networkpolicy allow-api-clients default-deny-ingress --ignore-not-found >/dev/null
-info "default deny in ${NS_DATA}; only Infisical and the CloudNativePG operator reach the data stores"
+info "default deny in ${NS_DATA}; only the Infisical pods and the CloudNativePG operator reach the data stores"
 
 step "Platform ready"

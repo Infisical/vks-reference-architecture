@@ -5,11 +5,12 @@
 source "$(dirname "$0")/lib/common.sh"
 
 step "Tools"
-require kubectl helm jq openssl curl
+require kubectl helm jq openssl curl column
+default_profile || require gpg   # Option B backup and restore drill (DR-01)
 info "kubectl $(kubectl version --client -o json | jq -r .clientVersion.gitVersion), helm $(helm version --template '{{.Version}}')"
 
 step "Cluster access"
-k get --raw /readyz >/dev/null || die "cannot reach the cluster API. Check KUBE_CONTEXT or run ./ns1-login-vks1"
+k get --raw /readyz >/dev/null || die "cannot reach the cluster API. Check KUBE_CONTEXT, or log in again with vcf context use (Step 2)"
 bind_state_to_cluster
 
 # Each preflight starts a new validation run; earlier results move to evidence/previous/.
@@ -31,13 +32,13 @@ capture storageclasses -- k get storageclass
 sc="$(storage_class_flag)"
 [[ -n "${sc}" ]] || die "no StorageClass set and no cluster default. Set STORAGE_CLASS in config.env"
 info "PVCs will use StorageClass ${sc}"
-k get volumesnapshotclass >/dev/null 2>&1 && capture snapshotclasses -- k get volumesnapshotclass || warn "no VolumeSnapshotClass CRD: Postgres backups will use object storage only"
+k get volumesnapshotclass >/dev/null 2>&1 && capture snapshotclasses -- k get volumesnapshotclass || info "no VolumeSnapshotClass in the cluster (not needed: DR-01 uses pg_dump)"
 
 step "VKS packages and add-ons"
 if k api-resources 2>/dev/null | grep -c packageinstalls >/dev/null; then
   capture vks-packages -- k get packageinstalls -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,PACKAGE:.spec.packageRef.refName,VERSION:.status.version,STATUS:.status.friendlyDescription
 else
-  info "no Carvel PackageInstall API (expected on kind)"
+  info "no Carvel PackageInstall API: not a VKS cluster, or the API is not visible to this user"
 fi
 if k get crd certificates.cert-manager.io >/dev/null 2>&1; then
   info "cert-manager present: $(k get deploy -A -l app.kubernetes.io/name=cert-manager -o jsonpath='{.items[0].spec.template.spec.containers[0].image}')"
@@ -46,7 +47,7 @@ else
 fi
 if k get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
   capture gatewayclasses -- k get gatewayclass
-else
+elif [[ "${INGRESS_MODE}" == gateway ]]; then
   info "Gateway API CRDs not installed: platform.sh will install them with Envoy Gateway"
 fi
 

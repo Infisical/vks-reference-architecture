@@ -1,7 +1,8 @@
 # NetworkPolicies from Infisical's Kubernetes hardening guide (Option A, bundled data
-# stores). Only Contour's Envoy reaches the Infisical API port. Infisical reaches DNS, its
-# PostgreSQL and Redis, the Infisical Gateway (token review), and HTTPS (license server and
-# integrations). The bundled data stores accept connections only from Infisical.
+# stores). Only the Contour ingress namespace (Envoy) reaches the Infisical API port.
+# Infisical reaches DNS, its PostgreSQL and Redis, the Infisical Gateway (token review),
+# and HTTPS (license server and integrations). The bundled data stores accept connections only from Infisical; the values
+# file turns off the bundled charts' own NetworkPolicies, which would admit any pod.
 # Without an Enterprise license, Kubernetes Auth uses the API reviewer: also allow egress
 # to the Kubernetes API server's port (6443 on VKS).
 apiVersion: networking.k8s.io/v1

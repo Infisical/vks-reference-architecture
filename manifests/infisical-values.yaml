@@ -43,13 +43,17 @@ infisical:
 ingress:
   enabled: false
   nginx: {enabled: false}
+# The bundled charts' own NetworkPolicies admit every source, and NetworkPolicies add up,
+# so they are turned off; infisical-network-policy.yaml admits only Infisical.
 postgresql:
   auth:
     password: "<generate-a-password>"
   primary:
     persistence: {enabled: true, storageClass: "<storage-class>"}
+    networkPolicy: {enabled: false}
 redis:
   auth:
     password: "<generate-a-password>"
   master:
     persistence: {enabled: true, storageClass: "<storage-class>"}
+  networkPolicy: {enabled: false}

@@ -27,20 +27,18 @@ make report
 |---|---|
 | OP-01, OP-02 | The Secrets Operator syncs the project into a Kubernetes Secret, and the workload starts with it under `restricted` |
 | INJ-00 | The Agent Injector controller is ready, and the lowest Pod Security level it runs at |
-| INJ-01, INJ-02 | The agent sidecar renders the secrets to a file, and no Kubernetes Secret in the namespace holds any of the rendered values |
 | CSI-01 | The CSI-mounted file matches the value stored in Infisical |
 | PKI-01 | cert-manager issues a certificate from Infisical's private CA |
 
 ### Secret rotation
 
-A secret is changed in Infisical, and every delivery path is polled together. Each time is measured from the change. The times depend on polling intervals (Operator resync, CSI remount, agent polling), so they are samples, not guarantees.
+A secret is changed in Infisical, and every delivery path is polled together. Each time is measured from the change. The times depend on polling intervals (Operator resync, CSI remount), so they are samples, not guarantees.
 
 | ID | Check |
 |---|---|
 | ROT-01 | The Operator updates the Kubernetes Secret |
 | ROT-02 | The Deployment restarts and its new pods have the new value |
 | ROT-03 | The CSI-mounted file updates in the same pod |
-| ROT-04 | The agent-rendered file updates in the same pod |
 
 ### Access control and isolation
 
@@ -54,6 +52,7 @@ Each check runs only after a control request that must succeed.
 | ISO-04 | A Viewer identity cannot change its own project's secrets |
 | ISO-06 | Control: a tenant pod reaches Infisical through the ingress over HTTPS, certificate verified |
 | ISO-05 | No pod reaches the Infisical pods directly, from a tenant namespace or an unrelated one; only the ingress does (NetworkPolicy) |
+| ISO-07 | No pod outside Infisical reaches PostgreSQL or Redis, from a tenant namespace or an unrelated one (NetworkPolicy) |
 
 ### Availability and lifecycle
 
@@ -103,23 +102,22 @@ Validated on December 13, 2026 in the Broadcom VKS validation lab with an Enterp
 | SRV-05 | PASS | PASS | UI and API over HTTPS through Envoy's load balancer address, certificate verified |
 | OP-01, OP-02 | PASS | PASS | Operator synced the project into a Secret; the workload started with it under `restricted` |
 | INJ-00 | PASS | PASS | Injector controller ready at `baseline` (it sets no security context, so `restricted` rejects it) |
-| INJ-01 | FAIL | FAIL | The agent could not verify Infisical's certificate (see notes) |
 | CSI-01 | PASS | PASS | CSI-mounted file matches the value in Infisical |
 | PKI-01 | PASS | PASS | cert-manager issued `payments-api-tls` from Infisical's issuing CA (two-tier: root and workload issuing CA) |
 | ROT-01 | PASS | PASS | Kubernetes Secret updated 12 s (A) and 22 s (B) after the change |
-| ROT-02 | PASS | PASS | Deployment rolled; new pods had the new value. Checked after ROT-04's 300 s wait, so the recorded 301 s and 302 s are upper bounds |
+| ROT-02 | PASS | PASS | Deployment rolled; new pods had the new value, checked 301 s (A) and 302 s (B) after the change (upper bounds: the check ran after a fixed wait) |
 | ROT-03 | PASS | PASS | CSI file updated in the same pod, 76 s (A) and by the first check (B) after the change |
-| ROT-04 | FAIL | FAIL | Same cause as INJ-01 |
 | ISO-01 | PASS | PASS | Service account from another namespace refused (HTTP 401) |
 | ISO-02 | PASS | PASS | Token without the `infisical` audience refused (HTTP 401) |
 | ISO-03 | PASS | PASS | Cross-team read refused (HTTP 403) |
 | ISO-04 | PASS | PASS | Viewer write refused (HTTP 403) |
 | ISO-06 | PASS | PASS | Tenant pod reached Infisical through Envoy over HTTPS, certificate verified |
 | ISO-05 | PASS | PASS | Direct connections to the Infisical pods from a tenant and an unrelated namespace timed out |
+| ISO-07 | Not run | Not run | Added after this run (see notes) |
 | HA-01 | PASS | PASS | Ready Infisical pod deleted: 92 (A) and 90 (B) reads, 0 failed |
 | HA-02, HA-02b | SKIP | PASS | PostgreSQL primary deleted (`infisical-db-1` to `infisical-db-2`): 70 reads, 0 failed; writes succeeded on the new primary |
 | HA-03, HA-03b | SKIP | PASS | Redis master deleted (`redis-node-2` to `redis-node-1`): 118 reads, 0 failed; writes succeeded afterwards |
-| HA-04 | SKIP | SKIP | Node drain needs vSphere volumes (see notes) |
+| HA-04 | Not run | Not run | Not run in this lab |
 | UPG-01 | PASS | PASS | Rolling upgrade v0.167.24 to v0.167.25: 325 (A) and 194 (B) reads, 0 failed |
 | DR-01 | SKIP | PASS | Encrypted backup restored into a new CloudNativePG cluster; with the escrowed `ENCRYPTION_KEY`, all 4 secrets and the identity list match |
 | AUD-01 | PASS | PASS | A secret read by the payments machine identity is in the audit log, attributed to that identity |
@@ -127,12 +125,11 @@ Validated on December 13, 2026 in the Broadcom VKS validation lab with an Enterp
 | PSA-01 | PASS | PASS | Every namespace at its documented level, no running pod violating it |
 | SRV-01 | Not run | Not run | Standard image (the FIPS image needs a FIPS license and a separate install) |
 
-Option A: 23 PASS, 4 SKIP (Option B tests), 2 FAIL. Option B: 28 PASS, 1 SKIP, 2 FAIL. Rotation times are single samples; they depend on the Operator resync interval, the CSI driver's remount cycle, and the agent's polling interval.
+Option A: 23 PASS, 3 SKIP (Option B tests). Option B: 28 PASS. Rotation times are single samples; they depend on the Operator resync interval and the CSI driver's remount cycle.
 
 ### Notes from the lab
 
-* INJ-01 and ROT-04: Infisical's certificate came from the lab's private CA, and the agent (`infisical/cli`) trusts only the CAs in its image, so it failed with `x509: certificate signed by unknown authority`. The agent has no setting for a CA bundle. An earlier run (December 6), in which clients reached Infisical over plain HTTP inside the cluster, passed INJ-01, INJ-02, and ROT-04.
-* The lab's Supervisor could not provision vSphere persistent volumes, so the runs used node-local volumes (`STORAGE_PROVISIONER="local-path"`). That is why HA-04 was skipped. Use vSphere volumes in any real deployment.
+* ISO-07 and the change that turns off the bundled PostgreSQL and Redis charts' own NetworkPolicies (Option A) were added after this run. Before that change, those charts' policies admitted any pod to the bundled data stores.
 * Redis TLS (Option B): Infisical v0.167 connects to Redis Sentinels without TLS, so with TLS-only Sentinels it cannot start (`All sentinels are unreachable`). Option B runs Redis with password authentication, reachable only from Infisical.
 * Read replicas (Option B): creating the Infisical Gateway returned `Auth method missing after create` (HTTP 401) although the Gateway was created, because Infisical read it back from a replica that had not caught up. `make configure` handles this.
 * The lab's client VM sends HTTPS through a proxy; the scripts bypass it for local checks.

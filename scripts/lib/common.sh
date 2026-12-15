@@ -97,6 +97,21 @@ ensure_namespace() {
   info "namespace ${name} (PSA enforce=${level})"
 }
 
+# A namespace that exists only for one test. Refuses a namespace of the same name that the
+# kit did not create, and recreates one left by an earlier, interrupted run, so every test
+# starts clean and cleanup deletes only what the kit owns.
+TEST_NS_LABEL="vks-validation.infisical.com/test-namespace"
+ensure_test_namespace() {
+  local name="$1" level="$2" owned
+  if k get namespace "${name}" >/dev/null 2>&1; then
+    owned="$(k get namespace "${name}" -o json | jq -r --arg l "${TEST_NS_LABEL}" '.metadata.labels[$l] // empty')"
+    [[ "${owned}" == true ]] || die "namespace ${name} exists and was not created by this kit; delete or rename it, then run again"
+    k delete namespace "${name}" --wait=true --timeout=300s >/dev/null
+  fi
+  ensure_namespace "${name}" "${level}"
+  k label namespace "${name}" --overwrite "${TEST_NS_LABEL}=true" >/dev/null
+}
+
 # Applies a Secret from KEY=VALUE lines on stdin, so values never appear in process
 # arguments. Usage: printf 'A=1\nB=2\n' | secret_apply NAMESPACE NAME [TYPE]
 secret_apply() {
@@ -139,8 +154,7 @@ newest_pod() {
 }
 
 storage_class_flag() {
-  if [[ "${STORAGE_PROVISIONER}" == local-path ]]; then echo local-path
-  elif [[ -n "${STORAGE_CLASS}" ]]; then echo "${STORAGE_CLASS}"; else k get storageclass -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}'; fi
+  if [[ -n "${STORAGE_CLASS}" ]]; then echo "${STORAGE_CLASS}"; else k get storageclass -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}'; fi
 }
 
 # ---- Generated credentials ------------------------------------------------

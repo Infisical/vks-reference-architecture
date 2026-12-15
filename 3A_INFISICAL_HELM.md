@@ -4,7 +4,7 @@ Install Infisical with the `infisical-standalone` Helm chart, following [Infisic
 
 * The chart's bundled ingress-nginx is disabled. It ships controller v1.1.0 (2021), and the ingress-nginx project is retired. Infisical is served over HTTPS through the VKS Contour add-on from [Step 2](2_VKS_DEPLOYMENT.md), with a certificate from cert-manager. TLS ends at Envoy.
 * Infisical runs three replicas, one per node, with a PodDisruptionBudget, startup and liveness probes, and a preStop delay for clean rolling upgrades.
-* NetworkPolicies admit only Envoy to the Infisical API, and only Infisical to its data stores.
+* NetworkPolicies admit only the ingress namespace (Contour's Envoy) to the Infisical API, and only Infisical to its data stores.
 
 The chart deploys PostgreSQL and Redis as single instances. For highly available data stores, see [Option B](3B_INFISICAL_PRODUCTION.md).
 
@@ -77,6 +77,8 @@ helm upgrade --install infisical infisical-helm-charts/infisical-standalone \
   --version 1.12.14 --namespace infisical -f manifests/infisical-values.yaml
 kubectl apply -f manifests/infisical-network-policy.yaml
 ```
+
+The values also turn off the bundled PostgreSQL and Redis charts' own NetworkPolicies. Those admit connections from any pod, and NetworkPolicies add up, so they would cancel `infisical-network-policy.yaml`, which admits only Infisical.
 
 The chart puts the PostgreSQL and Redis passwords in the Infisical Deployment's environment as plain values. Limit `get` on Deployments and Pods in the `infisical` namespace to administrators.
 

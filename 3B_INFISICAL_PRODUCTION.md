@@ -12,7 +12,7 @@ Option B replaces the chart's bundled data stores with highly available ones and
 | Application | Infisical, 3 replicas | Spread across zones and nodes, PodDisruptionBudget (`maxUnavailable: 1`), startup and liveness probes, preStop delay |
 | Database | PostgreSQL 17 on CloudNativePG, 3 instances | Verified TLS (`sslmode=verify-full`), read-replica pool, separate audit-log database |
 | Cache and queues | Redis, 3 nodes with Sentinel | Password authentication; reachable only from Infisical. Not TLS: Infisical v0.167 connects to Sentinels without TLS, so it cannot use TLS-only Sentinels |
-| Network | NetworkPolicies | The Infisical API accepts traffic only from Contour's Envoy; the data namespace denies all other ingress |
+| Network | NetworkPolicies | The Infisical API accepts traffic only from the Contour ingress namespace. The data namespace admits only the Infisical pods (PostgreSQL, Redis, and Sentinel ports), the CloudNativePG operator, and its own pods |
 
 All Infisical, database, and cache pods run under the `restricted` Pod Security level.
 
@@ -33,7 +33,7 @@ make platform
 make install
 ```
 
-`make platform` installs the CloudNativePG operator and a 3-instance PostgreSQL cluster, Redis with Sentinel, the Infisical certificate, and the NetworkPolicies. `make install` publishes Infisical through a Contour Ingress after bootstrap. `make install` creates the `infisical-secrets` Secret with the database, read-replica, audit-database, and Sentinel settings, installs `infisical-standalone` with its bundled data stores disabled, and bootstraps the instance.
+`make platform` installs the CloudNativePG operator and a 3-instance PostgreSQL cluster, Redis with Sentinel, the Infisical certificate, and the NetworkPolicies. `make install` creates the `infisical-secrets` Secret with the database, read-replica, audit-database, and Sentinel settings, installs `infisical-standalone` with its bundled data stores disabled, bootstraps the instance, and then publishes Infisical through a Contour Ingress.
 
 ### 3. Values reference
 
@@ -74,6 +74,6 @@ The `infisical-secrets` Secret for this layout sets these keys in addition to th
 ## Operations notes
 * After repeated failovers in a short window, a CloudNativePG replica can stop with `requested timeline is not a child of this server's history`. Delete the replica's PVC and pod; CloudNativePG re-clones it from the primary.
 * With read replicas, Infisical v0.167 can create an Infisical Gateway and then fail its own read-back with `Auth method missing after create` (HTTP 401), because the read reaches a replica that has not caught up. The Gateway exists; `make configure` looks it up by name.
-* Back up `ENCRYPTION_KEY` with the database backups. Test DR-01 restores a `pg_dump` backup into a new CloudNativePG cluster and checks that a new Infisical instance with the original key returns the same secrets and identities. The audit-log database (`infisical_audit`) is backed up separately.
+* Back up `ENCRYPTION_KEY` with the database backups. Test DR-01 restores a `pg_dump` backup into a new CloudNativePG cluster and checks that a new Infisical instance with the original key returns the same secrets and identities. DR-01 also writes an encrypted backup of the audit-log database (`infisical_audit`); the drill restores and checks the main database only.
 
 Continue with [Step 4. Workload Integrations](4_WORKLOAD_INTEGRATIONS.md).

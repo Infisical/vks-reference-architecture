@@ -12,7 +12,7 @@ The Secrets Operator writes secrets into Kubernetes Secrets by design. Choose th
 | PKI Issuer for cert-manager | X.509 certificates from Infisical's private CA | `restricted` |
 | External Secrets Operator (ESO) | A Kubernetes Secret, through ESO's Infisical provider | ESO's own requirements |
 
-`make configure` and `make integrations` perform every step on this page, including the Infisical projects, identities, and CA. The manual steps follow.
+`make configure` and `make integrations` perform every step on this page, including the Infisical projects, identities, and CA, except the example injected Deployment in step 4 (`make integrations` installs and checks the injector controller only). The manual steps follow.
 
 ## Versions
 * Helm charts: Secrets Operator 0.11.22, Agent Injector 0.1.13, CSI provider 0.2.4 (provider image v0.0.10), Secrets Store CSI driver 1.6.2, PKI Issuer 1.2.0 (image v1.1.0)
@@ -104,6 +104,8 @@ helm upgrade --install infisical-agent-injector infisical-helm-charts/infisical-
   --namespace infisical-injector
 sed "s/<identity-id>/<checkout-app-identity-id>/" manifests/agent-injector-example.yaml | kubectl apply -f -
 ```
+
+The agent verifies Infisical's certificate against the certificate authorities in its image and has no setting for a private CA bundle, so use the Agent Injector with Infisical served under a certificate from a public CA.
 
 The injector controller sets no security context, so its namespace needs `baseline`. The annotation `org.infisical.com/agent-set-security-context: "true"` gives the injected containers a security context that meets `restricted`. The agent's template polling interval must be 60 seconds or more.
 

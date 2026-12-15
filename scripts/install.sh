@@ -28,8 +28,13 @@ TLS_NAMESPACE="$(state_get TLS_NAMESPACE)"
 step "Root secrets"
 # Infisical's docs generate the key with `openssl rand -base64 32` for every image (FIPS
 # mode requires it). The key cannot change once data is encrypted with it.
+# Never generate a new key for an installation that already has one: that would replace
+# infisical-secrets and leave the existing data unreadable.
+if [[ -z "$(state_get ENCRYPTION_KEY)" ]] && k -n "${NS_INFISICAL}" get secret infisical-secrets >/dev/null 2>&1; then
+  die "Secret infisical-secrets already exists, but ${STATE_DIR} has no ENCRYPTION_KEY. Restore the state directory of the run that installed it (or the escrowed key) before running install.sh"
+fi
 ENCRYPTION_KEY="$(state_get_or_create ENCRYPTION_KEY 'rand_b64 32')"
-[[ ${#ENCRYPTION_KEY} -eq 44 ]] || die "stored ENCRYPTION_KEY is not a 256-bit base64 key; it belongs to an older install. Use a new STATE_DIR"
+[[ ${#ENCRYPTION_KEY} -eq 44 ]] || die "stored ENCRYPTION_KEY is not a 256-bit base64 key. Check ${STATE_DIR}/credentials.env"
 # Until the first admin exists, anyone who can reach the instance could claim it; the setup
 # token closes that window (docs: Protect the initial admin setup).
 SETUP_TOKEN="$(state_get_or_create INSTANCE_SETUP_TOKEN 'rand_hex 16')"
@@ -165,18 +170,21 @@ if default_profile; then
   # The chart's bundled PostgreSQL and Redis, with generated passwords in place of the
   # chart's samples and the configured StorageClass.
   cat >> "${values}" <<EOF
+# The subcharts' own NetworkPolicies admit every source (allowExternal), and policies
+# add up, so they are turned off: bundled-data-stores (platform.sh) admits only Infisical.
 postgresql:
   image: {registry: "${MIRROR_REGISTRY:-mirror.gcr.io}"}
   auth: {password: "${DB_PASSWORD}"}
   primary:
-    persistence: {enabled: ${BUNDLED_PERSISTENCE}, storageClass: "${SC}"}
+    persistence: {enabled: true, storageClass: "${SC}"}
+    networkPolicy: {enabled: false}
 redis:
   image: {registry: "${MIRROR_REGISTRY:-mirror.gcr.io}"}
   auth: {password: "${REDIS_PASSWORD}"}
   master:
-    persistence: {enabled: ${BUNDLED_PERSISTENCE}, storageClass: "${SC}"}
+    persistence: {enabled: true, storageClass: "${SC}"}
+  networkPolicy: {enabled: false}
 EOF
-  [[ "${BUNDLED_PERSISTENCE}" == "true" ]] || warn "bundled PostgreSQL and Redis run without persistent volumes (BUNDLED_PERSISTENCE=false); data is lost when those pods restart"
 else
   cat >> "${values}" <<EOF
 postgresql: {enabled: false}
