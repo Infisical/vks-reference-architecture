@@ -236,10 +236,10 @@ if want ISO; then
   }
   # Prints "open" if a TCP connection to HOST:PORT succeeds, "closed" if it times out or is
   # refused, "error:<curl exit code>" for anything else (DNS, setup), or "noprobe" if the
-  # probe pod never ran. Usage: tcp_probe NAMESPACE HOST PORT
+  # probe pod never ran. Usage: tcp_probe NAMESPACE HOST PORT [POD_LABELS]
   tcp_probe() {
-    local ns="$1" host="$2" port="$3" out="" name="tcp-probe-${RANDOM}" phase=""
-    k -n "${ns}" run "${name}" --restart=Never --image="${CURL_IMAGE}" \
+    local ns="$1" host="$2" port="$3" labels="${4:-}" out="" name="tcp-probe-${RANDOM}" phase=""
+    k -n "${ns}" run "${name}" --restart=Never --image="${CURL_IMAGE}" ${labels:+--labels="${labels}"} \
       --overrides="{\"spec\":{\"securityContext\":${POD_SC},\"containers\":[{\"name\":\"c\",\"image\":\"${CURL_IMAGE}\",\"args\":[\"-s\",\"-o\",\"/dev/null\",\"-w\",\"probe:%{time_connect}:%{exitcode}\",\"--connect-timeout\",\"5\",\"--max-time\",\"6\",\"telnet://${host}:${port}\"],\"securityContext\":${CTR_SC}}]}}" >/dev/null 2>&1 || true
     for _ in $(seq 1 60); do
       phase="$(k -n "${ns}" get pod "${name}" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
@@ -286,6 +286,15 @@ if want ISO; then
     ready="$(k -n "${svc_ns}" get endpointslices -l "kubernetes.io/service-name=${svc}" -o json \
       | jq '[.items[].endpoints[]? | select(.conditions.ready != false)] | length')"
     [[ "${ready}" -gt 0 ]] || reachable+="${svc}(no ready endpoints) "
+  done
+  # Control: a pod the NetworkPolicies admit (labeled like the Infisical pods, in their
+  # namespace) must reach each exact host and port, so "closed" below means blocked, not
+  # broken. The label alone matches neither the Infisical Service nor its Deployment,
+  # which also select on app and release, so the control pod receives no traffic.
+  for hp in "${stores[@]}"; do
+    r="$(tcp_probe "${NS_INFISICAL}" "${hp%:*}" "${hp##*:}" component=infisical)"
+    probes+="control->${hp%%.*}:${r} "
+    [[ "${r}" == open ]] || reachable+="control->${hp%%.*}(${r}, expected open) "
   done
   for ns in "${NS_APPS}" untrusted; do
     for hp in "${stores[@]}"; do
